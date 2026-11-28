@@ -13,7 +13,7 @@
 
 #include <chrono>
 
-#if defined(__BMI2__) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#if (defined(__BMI2__) || defined(VALKYRIE_FORCE_PEXT) || (defined(_MSC_VER) && defined(__AVX2__))) && !defined(VALKYRIE_NO_PEXT)
 #include <immintrin.h>
 #define VALKYRIE_USE_PEXT 1
 #else
@@ -290,6 +290,72 @@ inline const SliderAttackTables kSliders{};
     return kSliders.queen_attacks(sq, occ);
 }
 
+struct LineTables {
+    std::array<std::array<Bitboard, 64>, 64> line{};
+    std::array<std::array<Bitboard, 64>, 64> between{};
+};
+
+[[nodiscard]] consteval LineTables generate_line_tables() noexcept {
+    LineTables tbl{};
+    for (uint8_t s1 = 0; s1 < 64U; ++s1) {
+        const Square sq1 = static_cast<Square>(s1);
+        const int r1 = static_cast<int>(rank_of(sq1));
+        const int f1 = static_cast<int>(file_of(sq1));
+        for (uint8_t s2 = 0; s2 < 64U; ++s2) {
+            if (s1 == s2) continue;
+            const Square sq2 = static_cast<Square>(s2);
+            const int r2 = static_cast<int>(rank_of(sq2));
+            const int f2 = static_cast<int>(file_of(sq2));
+            const int dr = r2 - r1;
+            const int df = f2 - f1;
+            int step_r = 0, step_f = 0;
+            if (dr == 0) {
+                step_f = (df > 0) ? 1 : -1;
+            }
+            else if (df == 0) {
+                step_r = (dr > 0) ? 1 : -1;
+            }
+            else if (dr == df || dr == -df) {
+                step_r = (dr > 0) ? 1 : -1;
+                step_f = (df > 0) ? 1 : -1;
+            }
+            else {
+                continue;
+            }
+
+            Bitboard line_bb(0ULL);
+            for (int r = r1, f = f1; r >= 0 && r < 8 && f >= 0 && f < 8; r += step_r, f += step_f) {
+                line_bb.set(make_square(static_cast<uint8_t>(f), static_cast<uint8_t>(r)));
+            }
+            for (int r = r1 - step_r, f = f1 - step_f; r >= 0 && r < 8 && f >= 0 && f < 8; r -= step_r, f -= step_f) {
+                line_bb.set(make_square(static_cast<uint8_t>(f), static_cast<uint8_t>(r)));
+            }
+            tbl.line[s1][s2] = line_bb;
+
+            Bitboard between_bb(0ULL);
+            for (int r = r1 + step_r, f = f1 + step_f; r != r2 || f != f2; r += step_r, f += step_f) {
+                between_bb.set(make_square(static_cast<uint8_t>(f), static_cast<uint8_t>(r)));
+            }
+            tbl.between[s1][s2] = between_bb;
+        }
+    }
+    return tbl;
+}
+
+inline constexpr LineTables kLines = generate_line_tables();
+
+[[nodiscard]] constexpr Bitboard line_bb(Square s1, Square s2) noexcept {
+    return kLines.line[sq_index(s1)][sq_index(s2)];
+}
+
+[[nodiscard]] constexpr Bitboard between_bb(Square s1, Square s2) noexcept {
+    return kLines.between[sq_index(s1)][sq_index(s2)];
+}
+
+[[nodiscard]] constexpr bool aligned(Square s1, Square s2, Square s3) noexcept {
+    return line_bb(s1, s2).test(s3);
+}
+
 } // namespace attacks
 
 // ============================================================================
@@ -353,6 +419,32 @@ inline const SliderAttackTables kSliders{};
     return in_check(pos, pos.side_to_move());
 }
 
+// 批量位运算计算某方全部受控/威胁格掩码（供威胁感知历史表 Threat-aware History 使用）
+[[nodiscard]] inline Bitboard compute_attacked_squares(const Position& pos, Color attacker) noexcept {
+    const Bitboard occ = pos.occupancy();
+    const Bitboard pawns = pos.pieces(attacker, PieceType::Pawn);
+    Bitboard atk = (attacker == Color::White)
+        ? (pawns.shift<Direction::NorthEast>() | pawns.shift<Direction::NorthWest>())
+        : (pawns.shift<Direction::SouthEast>() | pawns.shift<Direction::SouthWest>());
+
+    for (Square sq : pos.pieces(attacker, PieceType::Knight)) {
+        atk |= attacks::knight_attacks(sq);
+    }
+    const Bitboard diag_sliders = pos.pieces(attacker, PieceType::Bishop) | pos.pieces(attacker, PieceType::Queen);
+    for (Square sq : diag_sliders) {
+        atk |= attacks::bishop_attacks(sq, occ);
+    }
+    const Bitboard orth_sliders = pos.pieces(attacker, PieceType::Rook) | pos.pieces(attacker, PieceType::Queen);
+    for (Square sq : orth_sliders) {
+        atk |= attacks::rook_attacks(sq, occ);
+    }
+    const Bitboard k_bb = pos.pieces(attacker, PieceType::King);
+    if (k_bb.any()) {
+        atk |= attacks::king_attacks(k_bb.lsb());
+    }
+    return atk;
+}
+
 // ============================================================================
 // 4. MoveList 固定容量栈数组容器 (零堆内存分配，最大容纳 256 步走法)
 // ============================================================================
@@ -382,13 +474,18 @@ public:
         return moves_[idx];
     }
 
+    [[nodiscard]] constexpr Move& operator[](size_t idx) noexcept {
+        assert(idx < size_);
+        return moves_[idx];
+    }
+
     [[nodiscard]] constexpr const Move* begin() const noexcept { return moves_.data(); }
     [[nodiscard]] constexpr const Move* end() const noexcept { return moves_.data() + size_; }
     [[nodiscard]] constexpr Move* begin() noexcept { return moves_.data(); }
     [[nodiscard]] constexpr Move* end() noexcept { return moves_.data() + size_; }
 
 private:
-    std::array<Move, kMaxMoves> moves_{};
+    std::array<Move, kMaxMoves> moves_;
     size_t                      size_ = 0;
 };
 
@@ -636,6 +733,150 @@ inline void generate_pseudo_legal_moves(const Position& pos, MoveList& list) noe
     }
 }
 
+// 专用吃子与升变生成器（仅生成吃子与全部升变走法，顺序与 generate_pseudo_legal_moves 严格一致）
+inline void generate_captures(const Position& pos, MoveList& list) noexcept {
+    list.clear();
+
+    const Color    us = pos.side_to_move();
+    const Color    them = ~us;
+    const Bitboard our_bb = pos.pieces(us);
+    const Bitboard their_all_bb = pos.pieces(them);
+    const Bitboard their_bb = their_all_bb & ~pos.pieces(them, PieceType::King);
+    const Bitboard occ_bb = our_bb | their_all_bb;
+    const Bitboard empty_bb = ~occ_bb;
+
+    const Bitboard pawns = pos.pieces(us, PieceType::Pawn);
+    if (us == Color::White) {
+        const Bitboard promo_pawns = pawns & Bitboard(0x00FF000000000000ULL);
+        const Bitboard non_promo_pawns = pawns & ~Bitboard(0x00FF000000000000ULL);
+
+        const Bitboard cap_nw = non_promo_pawns.shift<Direction::NorthWest>() & their_bb;
+        const Bitboard cap_ne = non_promo_pawns.shift<Direction::NorthEast>() & their_bb;
+        for (Square to : cap_nw) {
+            list.emplace_back(static_cast<Square>(sq_index(to) - 7U), to, MoveFlag::Capture);
+        }
+        for (Square to : cap_ne) {
+            list.emplace_back(static_cast<Square>(sq_index(to) - 9U), to, MoveFlag::Capture);
+        }
+
+        if (promo_pawns.any()) {
+            const Bitboard promo_push = promo_pawns.shift<Direction::North>() & empty_bb;
+            const Bitboard promo_nw = promo_pawns.shift<Direction::NorthWest>() & their_bb;
+            const Bitboard promo_ne = promo_pawns.shift<Direction::NorthEast>() & their_bb;
+
+            for (Square to : promo_push) {
+                push_promotions(list, static_cast<Square>(sq_index(to) - 8U), to, false);
+            }
+            for (Square to : promo_nw) {
+                push_promotions(list, static_cast<Square>(sq_index(to) - 7U), to, true);
+            }
+            for (Square to : promo_ne) {
+                push_promotions(list, static_cast<Square>(sq_index(to) - 9U), to, true);
+            }
+        }
+
+        const Square ep_sq = pos.ep_square();
+        if (ep_sq != Square::None) {
+            const Bitboard ep_attackers = attacks::pawn_attacks(Color::Black, ep_sq) & non_promo_pawns;
+            for (Square from : ep_attackers) {
+                list.emplace_back(from, ep_sq, MoveFlag::EnPassantCapture);
+            }
+        }
+    }
+    else {
+        const Bitboard promo_pawns = pawns & Bitboard(0x000000000000FF00ULL);
+        const Bitboard non_promo_pawns = pawns & ~Bitboard(0x000000000000FF00ULL);
+
+        const Bitboard cap_sw = non_promo_pawns.shift<Direction::SouthWest>() & their_bb;
+        const Bitboard cap_se = non_promo_pawns.shift<Direction::SouthEast>() & their_bb;
+        for (Square to : cap_sw) {
+            list.emplace_back(static_cast<Square>(sq_index(to) + 9U), to, MoveFlag::Capture);
+        }
+        for (Square to : cap_se) {
+            list.emplace_back(static_cast<Square>(sq_index(to) + 7U), to, MoveFlag::Capture);
+        }
+
+        if (promo_pawns.any()) {
+            const Bitboard promo_push = promo_pawns.shift<Direction::South>() & empty_bb;
+            const Bitboard promo_sw = promo_pawns.shift<Direction::SouthWest>() & their_bb;
+            const Bitboard promo_se = promo_pawns.shift<Direction::SouthEast>() & their_bb;
+
+            for (Square to : promo_push) {
+                push_promotions(list, static_cast<Square>(sq_index(to) + 8U), to, false);
+            }
+            for (Square to : promo_sw) {
+                push_promotions(list, static_cast<Square>(sq_index(to) + 9U), to, true);
+            }
+            for (Square to : promo_se) {
+                push_promotions(list, static_cast<Square>(sq_index(to) + 7U), to, true);
+            }
+        }
+
+        const Square ep_sq = pos.ep_square();
+        if (ep_sq != Square::None) {
+            const Bitboard ep_attackers = attacks::pawn_attacks(Color::White, ep_sq) & non_promo_pawns;
+            for (Square from : ep_attackers) {
+                list.emplace_back(from, ep_sq, MoveFlag::EnPassantCapture);
+            }
+        }
+    }
+
+    for (Square from : pos.pieces(us, PieceType::Knight)) {
+        for (Square to : (attacks::knight_attacks(from)& their_bb)) {
+            list.emplace_back(from, to, MoveFlag::Capture);
+        }
+    }
+    for (Square from : pos.pieces(us, PieceType::Bishop)) {
+        for (Square to : (attacks::bishop_attacks(from, occ_bb)& their_bb)) {
+            list.emplace_back(from, to, MoveFlag::Capture);
+        }
+    }
+    for (Square from : pos.pieces(us, PieceType::Rook)) {
+        for (Square to : (attacks::rook_attacks(from, occ_bb)& their_bb)) {
+            list.emplace_back(from, to, MoveFlag::Capture);
+        }
+    }
+    for (Square from : pos.pieces(us, PieceType::Queen)) {
+        for (Square to : (attacks::queen_attacks(from, occ_bb)& their_bb)) {
+            list.emplace_back(from, to, MoveFlag::Capture);
+        }
+    }
+
+    const Bitboard king_bb = pos.pieces(us, PieceType::King);
+    if (king_bb.any()) {
+        const Square ksq = king_bb.lsb();
+        for (Square to : (attacks::king_attacks(ksq)& their_bb)) {
+            list.emplace_back(ksq, to, MoveFlag::Capture);
+        }
+    }
+}
+
+// 计算当前己方被绝对牵制的棋子掩码（每个节点仅计算一次）
+[[nodiscard]] inline Bitboard compute_pinned(const Position& pos, Color us) noexcept {
+    const Color them = ~us;
+    const Bitboard king_bb = pos.pieces(us, PieceType::King);
+    if (king_bb.empty()) return Bitboard(0ULL);
+    const Square ksq = king_bb.lsb();
+    const Bitboard occ = pos.occupancy();
+    const Bitboard our_bb = pos.pieces(us);
+
+    const Bitboard diag_sliders = pos.pieces(them, PieceType::Bishop) | pos.pieces(them, PieceType::Queen);
+    const Bitboard orth_sliders = pos.pieces(them, PieceType::Rook) | pos.pieces(them, PieceType::Queen);
+
+    const Bitboard snipers =
+        (attacks::bishop_attacks(ksq, Bitboard(0ULL)) & diag_sliders) |
+        (attacks::rook_attacks(ksq, Bitboard(0ULL)) & orth_sliders);
+
+    Bitboard pinned(0ULL);
+    for (Square sniper_sq : snipers) {
+        const Bitboard between = attacks::between_bb(ksq, sniper_sq) & occ;
+        if (between.popcount() == 1) {
+            pinned |= (between & our_bb);
+        }
+    }
+    return pinned;
+}
+
 // 严格合法性检验 is_legal(pos, move)：无需拷贝整个 Position，直接基于位运算与射线阻挡检验走后己方王是否受攻
 [[nodiscard]] inline bool is_legal(const Position& pos, Move m) noexcept {
     if (m.is_none()) return false;
@@ -739,6 +980,30 @@ inline void generate_pseudo_legal_moves(const Position& pos, MoveList& list) noe
     if ((attacks::pawn_attacks(us, ksq) & pos.pieces(them, PieceType::Pawn) & to_mask).any()) return false;
 
     return true;
+}
+
+// 基于牵制子力掩码的快速合法性检验：非将军局面下非王/非过路兵/非易位走法 O(1) 判定
+[[nodiscard]] inline bool is_legal(const Position& pos, Move m, Bitboard pinned, bool is_in_check) noexcept {
+    if (is_in_check) return is_legal(pos, m);
+    if (m.is_none()) return false;
+
+    const Color us = pos.side_to_move();
+    if (pos.piece_on(m.to_sq()) == make_piece(~us, PieceType::King)) return false;
+
+    const Bitboard king_bb = pos.pieces(us, PieceType::King);
+    if (king_bb.empty()) return false;
+    const Square ksq = king_bb.lsb();
+    const Square from = m.from_sq();
+    const MoveFlag fl = m.flags();
+
+    if (from == ksq || fl == MoveFlag::EnPassantCapture ||
+        fl == MoveFlag::KingCastle || fl == MoveFlag::QueenCastle)
+    {
+        return is_legal(pos, m);
+    }
+
+    if (!pinned.test(from)) return true;
+    return attacks::aligned(from, m.to_sq(), ksq);
 }
 
 // 便捷函数：直接生成全部严格合法走法

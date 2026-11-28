@@ -1,10 +1,10 @@
 /**
  * @file main.cpp
- * @brief SparkFish 3.2.1 C++20 Chess Engine - Main Entry Point & Full-Stack Self-Test Suite
+ * @brief SparkFish C++20 Chess Engine - Main Entry Point & Full-Stack Self-Test Suite
  * @compile
  *   GCC/Clang: g++ -std=c++20 -O3 -march=native -pthread -Wall -Wextra -Wpedantic -Werror main.cpp -o valkyrie
  *   MSVC     : cl /std:c++20 /O2 /EHsc /W4 /WX main.cpp /Fe:Sparkfish.exe
- * @license MIT (100% Original Architecture designed for HalfKAv2 512x2 NNUE)
+ * @license MIT (100% Original Architecture designed for K32H3 NNUE)
  */
 
 #include "uci.hpp"
@@ -18,7 +18,7 @@ namespace valkyrie {
 
 // 运行阶段五全流程 UCI 协议、Polyglot 开局库、MultiPV、WDL 与 Lazy SMP 自检
 inline void run_stage5_self_test() {
-    std::cout << "=== SparkFish 4.0 (main.cpp + uci.hpp) Full-Stack Self-Test ===\n";
+    std::cout << "=== SparkFish 4.1-dev261128L1 (main.cpp + uci.hpp) Full-Stack Self-Test ===\n";
 
     std::ostringstream uci_out;
     uci::UciEngine engine(uci_out);
@@ -28,7 +28,7 @@ inline void run_stage5_self_test() {
     engine.process_command("isready");
 
     const std::string handshake = uci_out.str();
-    assert(handshake.find("id name SparkFish 4.0") != std::string::npos);
+    assert(handshake.find("id name SparkFish 4.1-dev261128L1") != std::string::npos);
     assert(handshake.find("option name Hash type spin") != std::string::npos);
     assert(handshake.find("option name Threads type spin") != std::string::npos);
     assert(handshake.find("option name NumaPolicy type combo") != std::string::npos);

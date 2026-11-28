@@ -628,8 +628,10 @@ public:
         ep_square_    = Square::None;
         halfmove_clk_ = 0;
         fullmove_num_ = 1;
-        zobrist_key_  = zobrist::kKeys.castling[0];
-        history_keys_.clear();
+        zobrist_key_ = zobrist::kKeys.castling[0];
+        pawn_key_ = 0ULL;
+        non_pawn_key_.fill(0ULL);
+        history_size_ = 0;
     }
 
     // 解析标准 FEN 字符串，成功返回 true，失败返回 false 并保持原局面不变
@@ -761,7 +763,14 @@ public:
         piece_bbs_[p_idx].set(s);
         color_bbs_[c_idx].set(s);
         mailbox_[sq_index(s)] = p;
-        zobrist_key_ ^= zobrist::kKeys.piece_sq[p_idx][sq_index(s)];
+        const uint64_t key = zobrist::kKeys.piece_sq[p_idx][sq_index(s)];
+        zobrist_key_ ^= key;
+        if (piece_type(p) == PieceType::Pawn) {
+            pawn_key_ ^= key;
+        }
+        else {
+            non_pawn_key_[c_idx] ^= key;
+        }
     }
 
     // 移除指定格上的棋子并增量更新位棋盘与 Zobrist Key
@@ -774,7 +783,14 @@ public:
         piece_bbs_[p_idx].clear(s);
         color_bbs_[c_idx].clear(s);
         mailbox_[sq_index(s)] = Piece::None;
-        zobrist_key_ ^= zobrist::kKeys.piece_sq[p_idx][sq_index(s)];
+        const uint64_t key = zobrist::kKeys.piece_sq[p_idx][sq_index(s)];
+        zobrist_key_ ^= key;
+        if (piece_type(p) == PieceType::Pawn) {
+            pawn_key_ ^= key;
+        }
+        else {
+            non_pawn_key_[c_idx] ^= key;
+        }
     }
 
     // 高效执行走子 make_move(Move, StateInfo&)：保存不可逆状态至 st 并增量更新位棋盘与 Zobrist
@@ -785,8 +801,11 @@ public:
         st.ep_square      = ep_square_;
         st.halfmove_clock = halfmove_clk_;
         st.captured_piece = Piece::None;
-        st.zobrist_key    = zobrist_key_;
-        history_keys_.push_back(zobrist_key_);
+        st.zobrist_key = zobrist_key_;
+        if (history_size_ < kMaxHistory) {
+            history_keys_[history_size_] = zobrist_key_;
+        }
+        ++history_size_;
 
         if (ep_square_ != Square::None) {
             zobrist_key_ ^= zobrist::kKeys.ep_file[file_of(ep_square_)];
@@ -803,9 +822,9 @@ public:
         castling_     = st.castling;
         ep_square_    = st.ep_square;
         halfmove_clk_ = st.halfmove_clock;
-        zobrist_key_  = st.zobrist_key;
-        if (!history_keys_.empty()) {
-            history_keys_.pop_back();
+        zobrist_key_ = st.zobrist_key;
+        if (history_size_ > 0) {
+            --history_size_;
         }
     }
 
@@ -817,9 +836,12 @@ public:
         st.ep_square      = ep_square_;
         st.halfmove_clock = halfmove_clk_;
         st.captured_piece = Piece::None;
-        st.zobrist_key    = zobrist_key_;
+        st.zobrist_key = zobrist_key_;
 
-        history_keys_.push_back(zobrist_key_);
+        if (history_size_ < kMaxHistory) {
+            history_keys_[history_size_] = zobrist_key_;
+        }
+        ++history_size_;
 
         const Square   from  = m.from_sq();
         const Square   to    = m.to_sq();
@@ -889,18 +911,21 @@ public:
             zobrist_key_ ^= zobrist::kKeys.ep_file[file_of(ep_square_)];
         }
 
-        // 8. 更新易位权并增量更新 Zobrist
+        // 8. 更新易位权并增量更新 Zobrist（64 字节常量表零分支掩码）
+        static constexpr std::array<uint8_t, 64> kCastlingMask = []() consteval {
+            std::array<uint8_t, 64> m{};
+            m.fill(0x0FU);
+            m[sq_index(Square::e1)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::WhiteBoth));
+            m[sq_index(Square::a1)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::WhiteQueenside));
+            m[sq_index(Square::h1)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::WhiteKingside));
+            m[sq_index(Square::e8)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::BlackBoth));
+            m[sq_index(Square::a8)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::BlackQueenside));
+            m[sq_index(Square::h8)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::BlackKingside));
+            return m;
+        }();
         zobrist_key_ ^= zobrist::kKeys.castling[static_cast<uint8_t>(castling_)];
-        auto revoke_by_sq = [&](Square s) noexcept {
-            if (s == Square::e1)      castling_ &= ~CastlingRights::WhiteBoth;
-            else if (s == Square::a1) castling_ &= ~CastlingRights::WhiteQueenside;
-            else if (s == Square::h1) castling_ &= ~CastlingRights::WhiteKingside;
-            else if (s == Square::e8) castling_ &= ~CastlingRights::BlackBoth;
-            else if (s == Square::a8) castling_ &= ~CastlingRights::BlackQueenside;
-            else if (s == Square::h8) castling_ &= ~CastlingRights::BlackKingside;
-        };
-        revoke_by_sq(from);
-        revoke_by_sq(to);
+        castling_ = static_cast<CastlingRights>(
+            static_cast<uint8_t>(castling_) & kCastlingMask[sq_index(from)] & kCastlingMask[sq_index(to)]);
         zobrist_key_ ^= zobrist::kKeys.castling[static_cast<uint8_t>(castling_)];
 
         // 9. 切换走子方
@@ -963,10 +988,10 @@ public:
         castling_     = st.castling;
         ep_square_    = st.ep_square;
         halfmove_clk_ = st.halfmove_clock;
-        zobrist_key_  = st.zobrist_key;
+        zobrist_key_ = st.zobrist_key;
 
-        if (!history_keys_.empty()) {
-            history_keys_.pop_back();
+        if (history_size_ > 0) {
+            --history_size_;
         }
 
         assert(zobrist_key_ == compute_zobrist_from_scratch());
@@ -994,10 +1019,12 @@ public:
     // 1. 若在搜索树内 (i <= ply) 遇到相同局面，2 次即构成循环（和棋）
     // 2. 若在对局历史中 (i > ply)，必须此前已出现至少 2 次（本步为第 3 次），才构成三次重复和棋！
     [[nodiscard]] bool is_repetition_draw(int ply) const noexcept {
-        const int end = std::min<int>(halfmove_clk_, static_cast<int>(history_keys_.size()));
+        const size_t valid_len = std::min(history_size_, kMaxHistory);
+        const int end = std::min<int>(halfmove_clk_, static_cast<int>(valid_len));
         int past_game_count = 0;
         for (int i = 2; i <= end; i += 2) {
-            if (history_keys_[history_keys_.size() - static_cast<size_t>(i)] == zobrist_key_) {
+            const size_t idx = history_size_ - static_cast<size_t>(i);
+            if (idx < kMaxHistory&& history_keys_[idx] == zobrist_key_) {
                 if (i <= ply) {
                     return true; // 搜索树内局部循环走法直接判和
                 }
@@ -1012,8 +1039,9 @@ public:
 
     [[nodiscard]] int repetition_count() const noexcept {
         int count = 1;
-        for (auto it = history_keys_.rbegin(); it != history_keys_.rend(); ++it) {
-            if (*it == zobrist_key_) ++count;
+        const size_t valid_len = std::min(history_size_, kMaxHistory);
+        for (size_t idx = valid_len; idx > 0; --idx) {
+            if (history_keys_[idx - 1] == zobrist_key_) ++count;
         }
         return count;
     }
@@ -1080,20 +1108,29 @@ public:
     [[nodiscard]] constexpr uint16_t halfmove_clock() const noexcept { return halfmove_clk_; }
     [[nodiscard]] constexpr uint16_t fullmove_number() const noexcept { return fullmove_num_; }
     [[nodiscard]] constexpr uint64_t zobrist_key() const noexcept { return zobrist_key_; }
+    [[nodiscard]] constexpr uint64_t pawn_key() const noexcept { return pawn_key_; }
+    [[nodiscard]] constexpr uint64_t non_pawn_key(Color c) const noexcept {
+        return non_pawn_key_[static_cast<size_t>(c)];
+    }
 
 private:
+    static constexpr size_t kMaxHistory = 1024;
+
     std::array<Bitboard, 12> piece_bbs_{};
     std::array<Bitboard, 2>  color_bbs_{};
     std::array<Piece, 64>    mailbox_{};
 
-    Color          side_to_move_ = Color::White;
-    CastlingRights castling_     = CastlingRights::None;
-    Square         ep_square_    = Square::None;
-    uint16_t       halfmove_clk_ = 0;
-    uint16_t       fullmove_num_ = 1;
-    uint64_t       zobrist_key_  = 0ULL;
+    Color                   side_to_move_ = Color::White;
+    CastlingRights          castling_ = CastlingRights::None;
+    Square                  ep_square_ = Square::None;
+    uint16_t                halfmove_clk_ = 0;
+    uint16_t                fullmove_num_ = 1;
+    uint64_t                zobrist_key_ = 0ULL;
+    uint64_t                pawn_key_ = 0ULL;
+    std::array<uint64_t, 2> non_pawn_key_{};
 
-    std::vector<uint64_t> history_keys_{};
+    std::array<uint64_t, kMaxHistory> history_keys_{};
+    size_t                            history_size_ = 0;
 };
 
 } // namespace valkyrie

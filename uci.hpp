@@ -1,10 +1,10 @@
 /**
  * @file uci.hpp
- * @brief Valkyrie C++20 Chess Engine - Stage 5 (Finale): UCI Protocol Engine Assembly,
+ * @brief SparkFish C++20 Chess Engine - Stage 5 (Finale): UCI Protocol Engine Assembly,
  *        Dynamic Time Management, Polyglot (.bin) Opening Book Loader & Binary Search,
  *        Multi-Threaded Lazy SMP, MultiPV Root Exclusion, WDL Sigmoid Model & NUMA Policy.
  * @standard C++20 (-std=c++20 / /std:c++20)
- * @license MIT (100% Original Architecture designed for HalfKAv2 512x2 NNUE)
+ * @license MIT (100% Original Architecture designed for K32H3 NNUE)
  */
 
 #pragma once
@@ -22,6 +22,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -37,7 +38,6 @@
 #elif defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
-#include <unistd.h>
 #endif
 
 namespace valkyrie::uci {
@@ -394,27 +394,37 @@ struct WdlProbabilities {
     int loss_permill = 333;
 };
 
-// 利用 NNUE centipawn 评分与盘面总子力计算千分比 (Win, Draw, Loss)，严格满足 W + D + L == 1000
-[[nodiscard]] inline WdlProbabilities compute_wdl(int score_cp, int piece_count) noexcept {
-    if (score_cp >= search::kMateThreshold) {
-        return WdlProbabilities{1000, 0, 0};
+// WDL 归一化基准参数（纯显示层，使 +1.00 = 100 cp 严格对应约 50% 胜率，不影响内部搜索）
+[[nodiscard]] inline double wdl_win50_internal_unit(int piece_count) noexcept {
+    const double m = std::clamp(static_cast<double>(piece_count), 6.0, 32.0) / 32.0;
+    return 240.0 + 120.0 * m; // 残局 ~262，中开局 ~360（内部单位）
+}
+
+[[nodiscard]] inline int normalize_score_to_cp(int raw_internal_score, int piece_count) noexcept {
+    const double a = wdl_win50_internal_unit(piece_count);
+    return static_cast<int>(std::round(100.0 * static_cast<double>(raw_internal_score) / a));
+}
+
+// 直接基于内部评分 raw_internal_score 与盘面总子力计算 WDL 千分比，严格满足 W + D + L == 1000
+[[nodiscard]] inline WdlProbabilities compute_wdl(int raw_internal_score, int piece_count) noexcept {
+    if (raw_internal_score >= search::kTbWinThreshold) {
+        return WdlProbabilities{ 1000, 0, 0 };
     }
-    if (score_cp <= -search::kMateThreshold) {
-        return WdlProbabilities{0, 0, 1000};
+    if (raw_internal_score <= -search::kTbWinThreshold) {
+        return WdlProbabilities{ 0, 0, 1000 };
     }
 
-    // 根据盘面剩余子力调整 Sigmoid 温度系数与平局带宽
-    const double phase = std::clamp(static_cast<double>(piece_count) / 32.0, 0.15, 1.0);
-    const double scale = 160.0 + 60.0 * phase;
-    const double draw_margin = 95.0 * (0.45 + 0.55 * phase);
+    const double m = std::clamp(static_cast<double>(piece_count), 6.0, 32.0) / 32.0;
+    const double a = wdl_win50_internal_unit(piece_count);
+    const double b = 75.0 + 25.0 * m;
 
     const auto sigmoid = [](double x) noexcept -> double {
         return 1.0 / (1.0 + std::exp(-x));
-    };
+        };
 
-    const double p_win  = sigmoid((static_cast<double>(score_cp) - draw_margin) / scale);
-    const double p_loss = sigmoid((-static_cast<double>(score_cp) - draw_margin) / scale);
-    const double p_draw = std::max(0.0, 1.0 - p_win - p_loss);
+    const double v = static_cast<double>(raw_internal_score);
+    const double p_win = sigmoid((v - a) / b);
+    const double p_loss = sigmoid((-v - a) / b);
 
     int w = static_cast<int>(std::round(p_win * 1000.0));
     int l = static_cast<int>(std::round(p_loss * 1000.0));
@@ -422,7 +432,7 @@ struct WdlProbabilities {
     l = std::clamp(l, 0, 1000 - w);
     const int d = 1000 - w - l;
 
-    return WdlProbabilities{w, d, l};
+    return WdlProbabilities{ w, d, l };
 }
 
 enum class NumaPolicy : uint8_t {
@@ -465,7 +475,7 @@ inline void apply_thread_numa_policy(size_t thread_idx, size_t total_threads, Nu
 #if defined(_WIN32)
     const DWORD_PTR mask = (static_cast<DWORD_PTR>(1) << (target_cpu % (sizeof(DWORD_PTR) * 8)));
     SetThreadAffinityMask(GetCurrentThread(), mask);
-#elif defined(__linux__) && !defined(__ANDROID__)
+#elif defined(__linux__)
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(target_cpu, &cpuset);
@@ -578,24 +588,33 @@ struct MultiPvLine {
     uint64_t          nodes        = 0;
     uint64_t          nps          = 0;
     int               hashfull     = 0;
-    int64_t           time_ms      = 0;
-    Move              root_move    = Move::null();
+    int64_t           time_ms = 0;
+    uint64_t          tbhits = 0;
+    Move              root_move = Move::null();
     std::vector<Move> pv           = {};
 };
 
-[[nodiscard]] inline std::string format_uci_score(int score) {
+[[nodiscard]] inline std::string format_uci_score(int score, int piece_count = 32) {
     std::ostringstream oss;
     if (score >= search::kMateThreshold) {
         const int plies_to_mate = search::kMateScore - score;
         const int moves_to_mate = std::max(1, (plies_to_mate + 1) / 2);
         oss << "mate " << moves_to_mate;
-    } else if (score <= -search::kMateThreshold) {
+    }
+    else if (score <= -search::kMateThreshold) {
         const int plies_to_mate = search::kMateScore + score;
         const int moves_to_mate = std::max(1, (plies_to_mate + 1) / 2);
         oss << "mate -" << moves_to_mate;
-    } else {
-        // 关键量化转换：训练器与内部评估 1 个兵 = 208 内部单位；UCI 规范 1 个兵 = 100 cp
-        const int cp = (score * 100) / 208;
+    }
+    else if (score >= search::kTbWinThreshold) {
+        oss << "cp 20000";
+    }
+    else if (score <= -search::kTbWinThreshold) {
+        oss << "cp -20000";
+    }
+    else {
+        // WDL 归一化显示：+100 cp 对应约 50% 胜率（仅作用于显示，不改动内部搜索评估）
+        const int cp = normalize_score_to_cp(score, piece_count);
         oss << "cp " << cp;
     }
     return oss.str();
@@ -610,17 +629,17 @@ struct MultiPvLine {
     oss << "info depth " << line.depth
         << " seldepth " << line.seldepth
         << " multipv " << line.multipv_rank
-        << " score " << format_uci_score(line.score);
+        << " score " << format_uci_score(line.score, piece_count);
 
     if (show_wdl) {
-        const int norm_cp = (line.score * 100) / 208;
-        const WdlProbabilities wdl = compute_wdl(norm_cp, piece_count);
+        const WdlProbabilities wdl = compute_wdl(line.score, piece_count);
         oss << " wdl " << wdl.win_permill << " " << wdl.draw_permill << " " << wdl.loss_permill;
     }
 
     oss << " nodes " << line.nodes
         << " nps " << line.nps
         << " hashfull " << line.hashfull
+        << " tbhits " << line.tbhits
         << " time " << line.time_ms
         << " pv";
 
@@ -674,6 +693,10 @@ struct EngineOptions {
     std::string style = "Normal"; // 棋风预设：Normal / Aggressive / Solid
     int         contempt = 0;        // 藐视和棋分：默认 0，Aggressive 默认 35
     int         uci_elo = 2721;      // 标称 Elo 等级分（供 GUI 自动填充显示）
+    std::string syzygy_path = "<empty>";
+    int         syzygy_probe_depth = 1;
+    bool        syzygy_50_move_rule = true;
+    int         syzygy_probe_limit = 7;
 };
 
 class UciEngine {
@@ -711,8 +734,19 @@ public:
             }
         }
 
+        // 自动探测引擎同级目录下的 syzygy / syzygy345 残局库
+        {
+            const std::string exe_dir = get_executable_directory();
+            for (const std::string& cand : { exe_dir + "syzygy", exe_dir + "syzygy345", std::string("syzygy"), std::string("syzygy345") }) {
+                if (tb_init(cand.c_str()) && TB_LARGEST > 0) {
+                    options_.syzygy_path = cand;
+                    break;
+                }
+            }
+        }
+
         // 启动时即刻输出引擎标识与 NNUE 加载状态（对标 Stockfish 启动横幅，无论命令行还是双击均立即可见）
-        out_ << "SparkFish 4.0 by SparkFish Team\n";
+        out_ << "SparkFish 4.1-dev261128L1 by SparkFish Team\n";
         if (shared_evaluator_->is_network_loaded()) {
             out_ << "info string NNUE: \"" << options_.eval_file << "\" loaded and verified (69,278,980 bytes)\n";
         }
@@ -724,6 +758,9 @@ public:
 
     ~UciEngine() {
         stop_search();
+        shutdown_main_worker();
+        shutdown_helper_pool();
+        tb_free();
     }
 
     // 处理单行 UCI 命令；若收到 "quit" 则返回 false 通知主循环退出
@@ -785,9 +822,8 @@ public:
 
     // 同步等待当前后台搜索线程完成（用于测试或命令行 bench）
     void wait_for_search() {
-        if (search_thread_.joinable()) {
-            search_thread_.join();
-        }
+        std::unique_lock<std::mutex> lk(main_mtx_);
+        main_done_cv_.wait(lk, [this]() { return !main_busy_; });
     }
 
     [[nodiscard]] const EngineOptions& options() const noexcept { return options_; }
@@ -806,11 +842,87 @@ private:
     std::vector<std::unique_ptr<search::Searcher>> helper_searchers_{};
     polyglot::OpeningBook             book_{};
 
-    LargeStackThread                  search_thread_{};
-    std::atomic<bool>                 searching_{false};
-    std::atomic<bool>                 in_ponder_{false};
-    std::atomic<int64_t>              ponder_soft_ms_{0};
-    std::atomic<int64_t>              ponder_hard_ms_{0};
+    struct MainSearchJob {
+        Position       pos{};
+        GoParameters   go{};
+        TimeAllocation alloc{};
+    };
+    struct HelperWorker {
+        LargeStackThread        thread{};
+        std::mutex              mtx{};
+        std::condition_variable cv{};
+        std::condition_variable done_cv{};
+        bool                    has_job = false;
+        bool                    busy = false;
+        bool                    quit = false;
+        size_t                  idx = 0;
+        Position                pos{};
+        int                     max_depth = 1;
+        TimeAllocation          alloc{};
+        std::atomic<uint64_t>*  helper_total_nodes = nullptr;
+    };
+
+    LargeStackThread                  main_worker_{};
+    std::mutex                        main_mtx_{};
+    std::condition_variable           main_cv_{};
+    std::condition_variable           main_done_cv_{};
+    bool                              main_has_job_ = false;
+    bool                              main_busy_ = false;
+    bool                              main_quit_ = false;
+    MainSearchJob                     main_job_{};
+
+    std::vector<std::unique_ptr<HelperWorker>> helper_pool_{};
+
+    std::atomic<bool>                 searching_{ false };
+    std::atomic<bool>                 in_ponder_{ false };
+    std::atomic<bool>                 fast_stop_{ false };
+    std::atomic<int64_t>              ponder_soft_ms_{ 0 };
+    std::atomic<int64_t>              ponder_hard_ms_{ 0 };
+
+    void ensure_main_worker_started() {
+        if (main_worker_.joinable()) return;
+        main_worker_ = LargeStackThread([this]() {
+            while (true) {
+                MainSearchJob job{};
+                {
+                    std::unique_lock<std::mutex> lk(main_mtx_);
+                    main_cv_.wait(lk, [this]() { return main_has_job_ || main_quit_; });
+                    if (main_quit_ && !main_has_job_) break;
+                    job = main_job_;
+                    main_has_job_ = false;
+                }
+                run_lazy_smp_search(job.pos, job.go, job.alloc);
+                {
+                    std::lock_guard<std::mutex> lk(main_mtx_);
+                    main_busy_ = false;
+                }
+                main_done_cv_.notify_all();
+            }
+        });
+    }
+
+    void shutdown_main_worker() {
+        if (!main_worker_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(main_mtx_);
+            main_quit_ = true;
+        }
+        main_cv_.notify_all();
+        main_worker_.join();
+    }
+
+    void shutdown_helper_pool() {
+        for (auto& w : helper_pool_) {
+            if (!w) continue;
+            {
+                std::lock_guard<std::mutex> lk(w->mtx);
+                w->quit = true;
+            }
+            w->cv.notify_all();
+            if (w->thread.joinable()) w->thread.join();
+        }
+        helper_pool_.clear();
+    }
 
     void cmd_isready() {
         std::lock_guard<std::mutex> lock(io_mutex_);
@@ -824,7 +936,7 @@ private:
 
     void cmd_uci() {
         std::lock_guard<std::mutex> lock(io_mutex_);
-        out_ << "id name SparkFish 4.0\n"
+        out_ << "id name SparkFish 4.1-dev261128L1\n"
             << "id author SparkFish Team\n"
             << "option name UCI_Elo type spin default " << options_.uci_elo << " min 1350 max 3200\n"
             << "option name Hash type spin default " << options_.hash_mb << " min 1 max 262144\n"
@@ -839,15 +951,18 @@ private:
             << "option name Move Overhead type spin default " << options_.move_overhead_ms << " min 0 max 5000\n"
             << "option name BookPath type string default <empty>\n"
             << "option name EvalFile type string default " << options_.eval_file << "\n"
+            << "option name SyzygyPath type string default <empty>\n"
+            << "option name SyzygyProbeDepth type spin default " << options_.syzygy_probe_depth << " min 1 max 100\n"
+            << "option name Syzygy50MoveRule type check default " << (options_.syzygy_50_move_rule ? "true" : "false") << "\n"
+            << "option name SyzygyProbeLimit type spin default " << options_.syzygy_probe_limit << " min 0 max 7\n"
             << "uciok\n" << std::flush;
     }
 
     void cmd_ucinewgame() {
         stop_search();
-        main_searcher_.clear_tt();
+        main_searcher_.tt().clear(options_.threads);
         main_searcher_.clear_heuristics();
         for (auto& helper : helper_searchers_) {
-            helper->clear_tt();
             helper->clear_heuristics();
         }
         game_state_history_.clear();
@@ -947,6 +1062,27 @@ private:
                     << "\n" << std::flush;
             }
         }
+        else if (name == "SyzygyPath") {
+            options_.syzygy_path = value.empty() ? "<empty>" : value;
+            if (options_.syzygy_path == "<empty>") {
+                tb_free();
+            }
+            else {
+                const bool ok = tb_init(options_.syzygy_path.c_str());
+                std::lock_guard<std::mutex> lock(io_mutex_);
+                out_ << "info string Found " << TB_LARGEST << "-men Syzygy tablebases ("
+                    << (ok ? "ok" : "empty/failed") << ")\n" << std::flush;
+            }
+        }
+        else if (name == "SyzygyProbeDepth") {
+            options_.syzygy_probe_depth = std::clamp(std::stoi(value.empty() ? "1" : value), 1, 100);
+        }
+        else if (name == "Syzygy50MoveRule") {
+            options_.syzygy_50_move_rule = (value == "true" || value == "1");
+        }
+        else if (name == "SyzygyProbeLimit") {
+            options_.syzygy_probe_limit = std::clamp(std::stoi(value.empty() ? "7" : value), 0, 7);
+        }
         else if (name == "EvalFile") {
             if (value.empty() || value == "<empty>" || value == "<embedded>") {
                 const bool ok = shared_evaluator_->load_embedded_network();
@@ -968,14 +1104,64 @@ private:
     }
 
     void rebuild_helper_threads() {
+        shutdown_helper_pool();
         helper_searchers_.clear();
         if (options_.threads > 1) {
             const size_t helper_count = options_.threads - 1;
             helper_searchers_.reserve(helper_count);
+            helper_pool_.reserve(helper_count);
             for (size_t i = 0; i < helper_count; ++i) {
                 // 真正的 Lazy SMP: 所有线程共享主搜索器的同一个 4 路组相联置换表与 NNUE 权重
                 helper_searchers_.push_back(
                     std::make_unique<search::Searcher>(main_searcher_.shared_tt(), shared_evaluator_));
+                auto hw = std::make_unique<HelperWorker>();
+                HelperWorker* raw_w = hw.get();
+                raw_w->thread = LargeStackThread([this, raw_w]() {
+                    bool numa_applied = false;
+                    while (true) {
+                        size_t idx = 0;
+                        Position pos{};
+                        int max_depth = 1;
+                        TimeAllocation alloc{};
+                        std::atomic<uint64_t>* total_nodes_ptr = nullptr;
+                        {
+                            std::unique_lock<std::mutex> lk(raw_w->mtx);
+                            raw_w->cv.wait(lk, [raw_w]() { return raw_w->has_job || raw_w->quit; });
+                            if (raw_w->quit && !raw_w->has_job) break;
+                            idx = raw_w->idx;
+                            pos = raw_w->pos;
+                            max_depth = raw_w->max_depth;
+                            alloc = raw_w->alloc;
+                            total_nodes_ptr = raw_w->helper_total_nodes;
+                            raw_w->has_job = false;
+                        }
+                        if (!fast_stop_.load(std::memory_order_acquire)) {
+                            if (!numa_applied) {
+                                apply_thread_numa_policy(idx + 1, options_.threads, options_.numa_policy);
+                                numa_applied = true;
+                            }
+                            search::SearchLimits worker_limits{};
+                            worker_limits.max_depth = std::min(search::kMaxPly - 2, max_depth + static_cast<int>(idx & 1U));
+                            worker_limits.is_ponder = in_ponder_.load(std::memory_order_acquire);
+                            worker_limits.hard_time_ms = alloc.hard_time_ms;
+                            worker_limits.contempt = options_.contempt;
+                            worker_limits.thread_id = static_cast<int>(idx + 1);
+                            worker_limits.syzygy_probe_depth = options_.syzygy_probe_depth;
+                            worker_limits.syzygy_50_move_rule = options_.syzygy_50_move_rule;
+                            worker_limits.syzygy_probe_limit = options_.syzygy_probe_limit;
+                            const auto st = helper_searchers_[idx]->search_position(pos, worker_limits, nullptr, false);
+                            if (total_nodes_ptr) {
+                                total_nodes_ptr->fetch_add(st.nodes, std::memory_order_relaxed);
+                            }
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(raw_w->mtx);
+                            raw_w->busy = false;
+                        }
+                        raw_w->done_cv.notify_all();
+                    }
+                });
+                helper_pool_.push_back(std::move(hw));
             }
         }
     }
@@ -1085,19 +1271,25 @@ private:
 
         ponder_soft_ms_.store(alloc.soft_time_ms, std::memory_order_relaxed);
         ponder_hard_ms_.store(alloc.hard_time_ms, std::memory_order_relaxed);
-        in_ponder_.store(go.ponder, std::memory_order_relaxed);
+        fast_stop_.store(false, std::memory_order_release);
+        in_ponder_.store(go.ponder, std::memory_order_release);
         searching_.store(true, std::memory_order_relaxed);
 
         const Position search_pos = root_pos_;
 
-        search_thread_ = LargeStackThread([this, search_pos, go, alloc]() mutable {
-            run_lazy_smp_search(search_pos, go, alloc);
-            });
+        ensure_main_worker_started();
+        {
+            std::lock_guard<std::mutex> lk(main_mtx_);
+            main_job_ = MainSearchJob{ search_pos, go, alloc };
+            main_has_job_ = true;
+            main_busy_ = true;
+        }
+        main_cv_.notify_one();
     }
 
     void cmd_ponderhit() {
         // 对手走出预期走法，将后台思考转为正常限时搜索并立即更新各搜索器内部时限与时钟基准！
-        in_ponder_.store(false, std::memory_order_relaxed);
+        in_ponder_.store(false, std::memory_order_release);
         const int64_t soft = ponder_soft_ms_.load(std::memory_order_relaxed);
         const int64_t hard = ponder_hard_ms_.load(std::memory_order_relaxed);
         main_searcher_.notify_ponderhit(soft, hard);
@@ -1107,13 +1299,15 @@ private:
     }
 
     void stop_search() {
-        in_ponder_.store(false, std::memory_order_relaxed);
+        fast_stop_.store(true, std::memory_order_release);
+        in_ponder_.store(false, std::memory_order_release);
         main_searcher_.request_stop();
         for (auto& helper : helper_searchers_) {
             helper->request_stop();
         }
-        if (search_thread_.joinable()) {
-            search_thread_.join();
+        {
+            std::unique_lock<std::mutex> lk(main_mtx_);
+            main_done_cv_.wait(lk, [this]() { return !main_busy_; });
         }
         searching_.store(false, std::memory_order_relaxed);
     }
@@ -1129,43 +1323,28 @@ private:
             ? std::clamp(go.depth, 1, search::kMaxPly - 2)
             : 64;
 
-        // 1. 启动 Lazy SMP 辅助搜索线程 (Thread 1 .. N-1)
-        std::vector<LargeStackThread> workers;
-        std::atomic<uint64_t> helper_total_nodes{ 0 };
-
-        if (options_.threads > 1 && helper_searchers_.size() == options_.threads - 1) {
-            for (size_t idx = 0; idx < helper_searchers_.size(); ++idx) {
-                workers.emplace_back(LargeStackThread([this, idx, pos, max_depth, alloc, &helper_total_nodes]() mutable {
-                    apply_thread_numa_policy(idx + 1, options_.threads, options_.numa_policy);
-                    search::SearchLimits worker_limits{};
-                    worker_limits.max_depth = std::min(search::kMaxPly - 2, max_depth + static_cast<int>(idx & 1U));
-                    worker_limits.is_ponder = in_ponder_.load(std::memory_order_relaxed);
-                    worker_limits.hard_time_ms = alloc.hard_time_ms;
-                    worker_limits.contempt = options_.contempt;
-                    worker_limits.thread_id = static_cast<int>(idx + 1);
-                    const auto st = helper_searchers_[idx]->search_position(pos, worker_limits, nullptr, false); // is_main_thread = false
-                    helper_total_nodes.fetch_add(st.nodes, std::memory_order_relaxed);
-                }));
-            }
-        }
-
         MoveList legal_root_moves;
         generate_legal_moves(pos, legal_root_moves);
 
+        auto wait_if_pondering = [&]() {
+            while (in_ponder_.load(std::memory_order_acquire) &&
+                !fast_stop_.load(std::memory_order_acquire))
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            };
+
         if (legal_root_moves.empty()) {
-            for (auto& h : helper_searchers_) h->request_stop();
-            for (auto& w : workers) if (w.joinable()) w.join();
+            wait_if_pondering();
             std::lock_guard<std::mutex> lock(io_mutex_);
             out_ << "bestmove 0000\n" << std::flush;
             searching_.store(false, std::memory_order_relaxed);
             return;
         }
 
-        // 唯一合法走法闪电早停（Only Move Fast-Path）：
-        // 若当前局面只有 1 步合法着法（例如被双将只有 1 格可逃），无须长考耗时，1 毫秒秒出，节省巨额时钟！
-        if (!go.infinite && !go.ponder && legal_root_moves.size() == 1) {
-            for (auto& h : helper_searchers_) h->request_stop();
-            for (auto& w : workers) if (w.joinable()) w.join();
+        // 唯一合法走法闪电早停（Only Move Fast-Path）：在启动辅助线程之前直接处理，彻底杜绝多线程竞态
+        if (!go.infinite && legal_root_moves.size() == 1) {
+            wait_if_pondering();
             std::lock_guard<std::mutex> lock(io_mutex_);
             out_ << "info depth 1 seldepth 1 score cp 0 nodes 1 time 1 pv " << legal_root_moves[0].to_uci() << "\n";
             out_ << "bestmove " << legal_root_moves[0].to_uci() << "\n" << std::flush;
@@ -1175,6 +1354,99 @@ private:
 
         const size_t multi_pv_count = std::min<size_t>(options_.multi_pv, legal_root_moves.size());
         const int piece_count = pos.occupancy().popcount();
+
+        // Syzygy 根节点 DTZ 秒出通道（在启动辅助线程之前查库，并兼容 go ponder -> ponderhit 秒出）
+        const int tb_root_limit = std::min<int>(options_.syzygy_probe_limit, static_cast<int>(TB_LARGEST));
+        if (multi_pv_count == 1 && !go.infinite && tb_root_limit > 0 &&
+            pos.castling_rights() == CastlingRights::None && piece_count <= tb_root_limit)
+        {
+            unsigned results[TB_MAX_MOVES]{};
+            const unsigned ep_sq = (pos.ep_square() != Square::None) ? static_cast<unsigned>(sq_index(pos.ep_square())) : 0U;
+            const unsigned tb_res = tb_probe_root(
+                pos.pieces(Color::White).raw(),
+                pos.pieces(Color::Black).raw(),
+                (pos.pieces(Color::White, PieceType::King) | pos.pieces(Color::Black, PieceType::King)).raw(),
+                (pos.pieces(Color::White, PieceType::Queen) | pos.pieces(Color::Black, PieceType::Queen)).raw(),
+                (pos.pieces(Color::White, PieceType::Rook) | pos.pieces(Color::Black, PieceType::Rook)).raw(),
+                (pos.pieces(Color::White, PieceType::Bishop) | pos.pieces(Color::Black, PieceType::Bishop)).raw(),
+                (pos.pieces(Color::White, PieceType::Knight) | pos.pieces(Color::Black, PieceType::Knight)).raw(),
+                (pos.pieces(Color::White, PieceType::Pawn) | pos.pieces(Color::Black, PieceType::Pawn)).raw(),
+                static_cast<unsigned>(pos.halfmove_clock()),
+                0U,
+                ep_sq,
+                pos.side_to_move() == Color::White,
+                results);
+
+            if (tb_res != TB_RESULT_FAILED && tb_res != TB_RESULT_CHECKMATE && tb_res != TB_RESULT_STALEMATE) {
+                const Square from_sq = static_cast<Square>(TB_GET_FROM(tb_res));
+                const Square to_sq = static_cast<Square>(TB_GET_TO(tb_res));
+                const unsigned promo = TB_GET_PROMOTES(tb_res);
+                Move tb_mv = Move::null();
+                for (Move lm : legal_root_moves) {
+                    if (lm.from_sq() == from_sq && lm.to_sq() == to_sq) {
+                        if (promo == 0 && !lm.is_promotion()) { tb_mv = lm; break; }
+                        if (promo != 0 && lm.is_promotion()) {
+                            const PieceType pt = lm.promotion_type();
+                            if ((promo == TB_PROMOTES_QUEEN && pt == PieceType::Queen) ||
+                                (promo == TB_PROMOTES_ROOK && pt == PieceType::Rook) ||
+                                (promo == TB_PROMOTES_BISHOP && pt == PieceType::Bishop) ||
+                                (promo == TB_PROMOTES_KNIGHT && pt == PieceType::Knight))
+                            {
+                                tb_mv = lm; break;
+                            }
+                        }
+                    }
+                }
+                if (!tb_mv.is_none()) {
+                    wait_if_pondering();
+                    const unsigned wdl_val = TB_GET_WDL(tb_res);
+                    int root_score = 0;
+                    if (wdl_val == TB_WIN) root_score = search::kTbWinScore;
+                    else if (wdl_val == TB_LOSS) root_score = -search::kTbWinScore;
+                    else if ((wdl_val == TB_CURSED_WIN || wdl_val == TB_BLESSED_LOSS) && !options_.syzygy_50_move_rule) {
+                        root_score = (wdl_val == TB_CURSED_WIN) ? search::kTbWinScore : -search::kTbWinScore;
+                    }
+                    MultiPvLine tb_line{};
+                    tb_line.multipv_rank = 1;
+                    tb_line.depth = 1;
+                    tb_line.seldepth = 1;
+                    tb_line.score = root_score;
+                    tb_line.nodes = 1;
+                    tb_line.nps = 1000;
+                    tb_line.hashfull = main_searcher_.tt().hashfull();
+                    tb_line.tbhits = 1;
+                    tb_line.time_ms = 1;
+                    tb_line.root_move = tb_mv;
+                    tb_line.pv = { tb_mv };
+                    std::lock_guard<std::mutex> lock(io_mutex_);
+                    out_ << format_uci_info_line(tb_line, options_.uci_show_wdl, piece_count) << "\n"
+                        << "bestmove " << tb_mv.to_uci() << "\n" << std::flush;
+                    searching_.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+
+        // 1. 仅在确实需要进入主搜索时，唤醒常驻 Lazy SMP 辅助工作线程 (Thread 1 .. N-1)
+        std::atomic<uint64_t> helper_total_nodes{ 0 };
+        const bool dispatch_helpers = (options_.threads > 1 && helper_pool_.size() == options_.threads - 1);
+
+        if (dispatch_helpers) {
+            for (size_t idx = 0; idx < helper_pool_.size(); ++idx) {
+                auto& hw = helper_pool_[idx];
+                {
+                    std::lock_guard<std::mutex> lk(hw->mtx);
+                    hw->idx = idx;
+                    hw->pos = pos;
+                    hw->max_depth = max_depth;
+                    hw->alloc = alloc;
+                    hw->helper_total_nodes = &helper_total_nodes;
+                    hw->has_job = true;
+                    hw->busy = true;
+                }
+                hw->cv.notify_one();
+            }
+        }
 
         Move best_move   = legal_root_moves[0];
         Move ponder_move = Move::null();
@@ -1187,7 +1459,10 @@ private:
             limits.is_ponder    = in_ponder_.load(std::memory_order_relaxed);
             limits.soft_time_ms = alloc.soft_time_ms;
             limits.hard_time_ms = alloc.hard_time_ms;
-            limits.contempt = options_.contempt; // <--- 加这一行！
+            limits.contempt = options_.contempt;
+            limits.syzygy_probe_depth = options_.syzygy_probe_depth;
+            limits.syzygy_50_move_rule = options_.syzygy_50_move_rule;
+            limits.syzygy_probe_limit = options_.syzygy_probe_limit;
 
             auto on_depth = [&](const search::SearchStats& stats) {
                 const auto now = std::chrono::steady_clock::now();
@@ -1195,19 +1470,22 @@ private:
                     1,
                     std::chrono::duration_cast<std::chrono::milliseconds>(now - t_start).count());
                 uint64_t total_n = stats.nodes;
+                uint64_t total_tb = stats.tbhits;
                 for (const auto& h : helper_searchers_) {
                     total_n += h->stats().nodes;
+                    total_tb += h->stats().tbhits;
                 }
 
                 MultiPvLine line{};
                 line.multipv_rank = 1;
-                line.depth        = stats.depth;
-                line.seldepth     = stats.seldepth;
-                line.score        = stats.best_score;
-                line.nodes        = total_n;
-                line.nps          = (total_n * 1000ULL) / static_cast<uint64_t>(elapsed_ms);
-                line.hashfull     = main_searcher_.tt().hashfull();
-                line.time_ms      = elapsed_ms;
+                line.depth = stats.depth;
+                line.seldepth = stats.seldepth;
+                line.score = stats.best_score;
+                line.nodes = total_n;
+                line.nps = (total_n * 1000ULL) / static_cast<uint64_t>(elapsed_ms);
+                line.hashfull = main_searcher_.tt().hashfull();
+                line.tbhits = total_tb;
+                line.time_ms = elapsed_ms;
                 line.root_move    = stats.best_move;
                 line.pv           = stats.pv_line;
 
@@ -1296,11 +1574,105 @@ private:
 
         // 搜索完毕，直接同步辅助线程并出步，严禁任何可能死锁的自旋睡眠
 
-        // 停止并回收所有 Lazy SMP 辅助线程
+        // 停止并等待所有常驻 Lazy SMP 辅助线程完成本轮搜索（线程保持常驻）
         for (auto& h : helper_searchers_) h->request_stop();
-        for (auto& w : workers) {
-            if (w.joinable()) w.join();
+        if (dispatch_helpers) {
+            for (auto& hw : helper_pool_) {
+                std::unique_lock<std::mutex> lk(hw->mtx);
+                hw->done_cv.wait(lk, [&hw]() { return !hw->busy; });
+            }
         }
+
+        // 多线程 Best Thread Voting（仅 MultiPV == 1 且存在辅助线程时启用）
+        if (multi_pv_count == 1 && !helper_searchers_.empty()) {
+            std::vector<const search::SearchStats*> pool;
+            pool.reserve(1 + helper_searchers_.size());
+            if (!main_searcher_.stats().best_move.is_none() && main_searcher_.stats().depth > 0) {
+                pool.push_back(&main_searcher_.stats());
+            }
+            for (const auto& h : helper_searchers_) {
+                if (!h->stats().best_move.is_none() && h->stats().depth > 0) {
+                    pool.push_back(&h->stats());
+                }
+            }
+            if (pool.size() > 1) {
+                int min_score = pool[0]->best_score;
+                for (const auto* s : pool) {
+                    min_score = std::min(min_score, s->best_score);
+                }
+
+                const search::SearchStats* best_thread = pool[0];
+                const bool any_mate = std::any_of(pool.begin(), pool.end(), [](const search::SearchStats* s) {
+                    return s->best_score >= search::kMateThreshold;
+                    });
+
+                if (any_mate) {
+                    for (const auto* s : pool) {
+                        if (s->best_score > best_thread->best_score ||
+                            (s->best_score == best_thread->best_score && s->depth > best_thread->depth))
+                        {
+                            best_thread = s;
+                        }
+                    }
+                }
+                else {
+                    auto vote_for = [&](Move mv) -> int64_t {
+                        int64_t v = 0;
+                        for (const auto* s : pool) {
+                            if (s->best_move == mv) {
+                                v += static_cast<int64_t>(s->best_score - min_score + 14) * s->depth;
+                            }
+                        }
+                        return v;
+                        };
+                    int64_t best_votes = vote_for(best_thread->best_move);
+                    for (const auto* s : pool) {
+                        const int64_t v = vote_for(s->best_move);
+                        if (v > best_votes ||
+                            (s->best_move == best_thread->best_move &&
+                                (s->depth > best_thread->depth ||
+                                    (s->depth == best_thread->depth && s->best_score > best_thread->best_score))))
+                        {
+                            best_votes = v;
+                            best_thread = s;
+                        }
+                    }
+                }
+
+                if (best_thread != &main_searcher_.stats()) {
+                    best_move = best_thread->best_move;
+                    ponder_move = (best_thread->pv_line.size() >= 2) ? best_thread->pv_line[1] : Move::null();
+
+                    uint64_t total_n = main_searcher_.stats().nodes;
+                    uint64_t total_tb = main_searcher_.stats().tbhits;
+                    for (const auto& h : helper_searchers_) {
+                        total_n += h->stats().nodes;
+                        total_tb += h->stats().tbhits;
+                    }
+                    const int64_t elapsed_ms = std::max<int64_t>(
+                        1,
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t_start).count());
+                    MultiPvLine voted_line{};
+                    voted_line.multipv_rank = 1;
+                    voted_line.depth = best_thread->depth;
+                    voted_line.seldepth = best_thread->seldepth;
+                    voted_line.score = best_thread->best_score;
+                    voted_line.nodes = total_n;
+                    voted_line.nps = (total_n * 1000ULL) / static_cast<uint64_t>(elapsed_ms);
+                    voted_line.hashfull = main_searcher_.tt().hashfull();
+                    voted_line.tbhits = total_tb;
+                    voted_line.time_ms = elapsed_ms;
+                    voted_line.root_move = best_thread->best_move;
+                    voted_line.pv = best_thread->pv_line;
+                    std::lock_guard<std::mutex> lock(io_mutex_);
+                    out_ << format_uci_info_line(voted_line, options_.uci_show_wdl, piece_count) << "\n" << std::flush;
+                }
+            }
+        }
+
+        // 若仍在后台思考（例如已算穿杀棋或搜满最大深度），必须等待 ponderhit 或 stop 后再吐 bestmove，严禁抢跑违规
+        wait_if_pondering();
 
         // 输出最终 bestmove <move> [ponder <move>]
         {

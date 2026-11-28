@@ -14,10 +14,14 @@
 #include "position.hpp"
 #include "movegen.hpp"
 #include "nnue.hpp"
+extern "C" {
+#include "syzygy/tbprobe.h"
+}
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <thread>
 #include <iomanip>
 
 namespace valkyrie::search {
@@ -26,10 +30,19 @@ namespace valkyrie::search {
 // 1. 搜索常量与杀棋分数 (Mate Score <-> Ply 标准转化)
 // ============================================================================
 
-inline constexpr int kMaxPly        = 128;
+#ifndef SPARKFISH_USE_CAPTURE_LMR
+#define SPARKFISH_USE_CAPTURE_LMR 1
+#endif
+#ifndef SPARKFISH_RESTRICT_PASSED_PAWN_EXT
+#define SPARKFISH_RESTRICT_PASSED_PAWN_EXT 1
+#endif
+
+    inline constexpr int kMaxPly = 128;
 inline constexpr int kInfiniteScore = 32000;
 inline constexpr int kMateScore     = 31000;
 inline constexpr int kMateThreshold = kMateScore - kMaxPly; // 30872
+inline constexpr int kTbWinScore = 30000;
+inline constexpr int kTbWinThreshold = kTbWinScore - kMaxPly; // 29872
 inline constexpr int kValueNone     = 32500;
 inline constexpr int kDrawScore     = 0;
 
@@ -111,28 +124,13 @@ inline constexpr std::array<int, 7> kPieceValue = {
 }
 // ▲▲▲ 添加结束 ▲▲▲
 
-// 计算纯兵型 Zobrist 键（用于 CorrHist 评估校准历史）
+// O(1) 直接读取 Position 增量维护的兵型与非兵子力 Zobrist 键
 [[nodiscard]] inline uint64_t compute_pawn_key(const Position& pos) noexcept {
-    uint64_t k = 0ULL;
-    for (Square s : pos.pieces(Color::White, PieceType::Pawn)) {
-        k ^= zobrist::kKeys.piece_sq[0][sq_index(s)];
-    }
-    for (Square s : pos.pieces(Color::Black, PieceType::Pawn)) {
-        k ^= zobrist::kKeys.piece_sq[6][sq_index(s)];
-    }
-    return k;
+    return pos.pawn_key();
 }
 
-// 计算单方非兵子力（马、象、车、后、王）Zobrist 键
 [[nodiscard]] inline uint64_t compute_non_pawn_key(const Position& pos, Color side) noexcept {
-    uint64_t k = 0ULL;
-    const int base = (side == Color::White) ? 0 : 6;
-    for (int pt = 1; pt <= 5; ++pt) {
-        for (Square s : pos.pieces(side, static_cast<PieceType>(pt))) {
-            k ^= zobrist::kKeys.piece_sq[base + pt][sq_index(s)];
-        }
-    }
-    return k;
+    return pos.non_pawn_key(side);
 }
 
 // 快速估算下一步走完后的 Zobrist Key（用于向 CPU 提前发出 TT 缓存预取指令）
@@ -170,14 +168,18 @@ struct alignas(16) TTEntry {
     int16_t  score       = 0;    // 经过 score_to_tt 调整后的分数
     int16_t  static_eval = 0;    // 静态 NNUE 评估缓存
     int8_t   depth       = -1;   // 搜索深度
-    uint8_t  gen_bound   = 0;    // 高 6 位存 age (0..63)，低 2 位存 TTBound
+    uint8_t  gen_bound = 0;    // 高 5 位存 age (0..31)，bit 2 存 ttPv，低 2 位存 TTBound
 
     [[nodiscard]] constexpr TTBound bound() const noexcept {
         return static_cast<TTBound>(gen_bound & 0x03U);
     }
 
+    [[nodiscard]] constexpr bool is_pv() const noexcept {
+        return (gen_bound & 0x04U) != 0U;
+    }
+
     [[nodiscard]] constexpr uint8_t age() const noexcept {
-        return static_cast<uint8_t>(gen_bound >> 2U);
+        return static_cast<uint8_t>(gen_bound >> 3U);
     }
 
     [[nodiscard]] constexpr Move move() const noexcept {
@@ -215,13 +217,36 @@ public:
         age_  = 0;
     }
 
-    void clear() noexcept {
-        std::fill(table_.begin(), table_.end(), TTCluster{});
+    void clear(size_t num_threads = 1) noexcept {
+        if (num_threads <= 1 || table_.size() < 65536ULL) {
+            std::fill(table_.begin(), table_.end(), TTCluster{});
+        } else {
+            const size_t n_workers = std::min<size_t>(num_threads, 64);
+            const size_t total = table_.size();
+            const size_t chunk = (total + n_workers - 1) / n_workers;
+            std::vector<std::thread> workers;
+            workers.reserve(n_workers - 1);
+            for (size_t t = 1; t < n_workers; ++t) {
+                const size_t beg = t * chunk;
+                if (beg >= total) break;
+                const size_t end = std::min(total, beg + chunk);
+                workers.emplace_back([this, beg, end]() noexcept {
+                    std::fill(table_.begin() + static_cast<std::ptrdiff_t>(beg),
+                              table_.begin() + static_cast<std::ptrdiff_t>(end),
+                              TTCluster{});
+                });
+            }
+            const size_t end0 = std::min(total, chunk);
+            std::fill(table_.begin(), table_.begin() + static_cast<std::ptrdiff_t>(end0), TTCluster{});
+            for (auto& w : workers) {
+                if (w.joinable()) w.join();
+            }
+        }
         age_ = 0;
     }
 
     void new_search() noexcept {
-        age_ = static_cast<uint8_t>((age_ + 1U) & 0x3FU);
+        age_ = static_cast<uint8_t>((age_ + 1U) & 0x1FU);
     }
 
     [[nodiscard]] size_t size_entries() const noexcept { return table_.size() * 4; }
@@ -257,7 +282,8 @@ public:
         int static_eval,
         int depth,
         TTBound bound,
-        int ply) noexcept
+        int ply,
+        bool is_pv = false) noexcept
     {
         if (table_.empty()) return;
         TTCluster& c = table_[key & mask_];
@@ -275,8 +301,9 @@ public:
                     c.entries[i].best_move   = best_move.raw();
                     c.entries[i].score       = static_cast<int16_t>(std::clamp(score_to_tt(score, ply), -32767, 32767));
                     c.entries[i].static_eval = static_cast<int16_t>(std::clamp(static_eval, -32767, 32767));
-                    c.entries[i].depth       = static_cast<int8_t>(std::clamp(depth, 0, 127));
-                    c.entries[i].gen_bound   = static_cast<uint8_t>((age_ << 2U) | static_cast<uint8_t>(bound));
+                    c.entries[i].depth = static_cast<int8_t>(std::clamp(depth, 0, 127));
+                    const bool pv_flag = is_pv || c.entries[i].is_pv();
+                    c.entries[i].gen_bound = static_cast<uint8_t>((age_ << 3U) | (pv_flag ? 0x04U : 0U) | static_cast<uint8_t>(bound));
                 }
                 return;
             }
@@ -289,8 +316,8 @@ public:
                 c.entries[i].best_move   = best_move.raw();
                 c.entries[i].score       = static_cast<int16_t>(std::clamp(score_to_tt(score, ply), -32767, 32767));
                 c.entries[i].static_eval = static_cast<int16_t>(std::clamp(static_eval, -32767, 32767));
-                c.entries[i].depth       = static_cast<int8_t>(std::clamp(depth, 0, 127));
-                c.entries[i].gen_bound   = static_cast<uint8_t>((age_ << 2U) | static_cast<uint8_t>(bound));
+                c.entries[i].depth = static_cast<int8_t>(std::clamp(depth, 0, 127));
+                c.entries[i].gen_bound = static_cast<uint8_t>((age_ << 3U) | (is_pv ? 0x04U : 0U) | static_cast<uint8_t>(bound));
                 return;
             }
         }
@@ -317,8 +344,8 @@ public:
         c.entries[victim_idx].best_move   = best_move.raw();
         c.entries[victim_idx].score       = static_cast<int16_t>(std::clamp(score_to_tt(score, ply), -32767, 32767));
         c.entries[victim_idx].static_eval = static_cast<int16_t>(std::clamp(static_eval, -32767, 32767));
-        c.entries[victim_idx].depth       = static_cast<int8_t>(std::clamp(depth, 0, 127));
-        c.entries[victim_idx].gen_bound   = static_cast<uint8_t>((age_ << 2U) | static_cast<uint8_t>(bound));
+        c.entries[victim_idx].depth = static_cast<int8_t>(std::clamp(depth, 0, 127));
+        c.entries[victim_idx].gen_bound = static_cast<uint8_t>((age_ << 3U) | (is_pv ? 0x04U : 0U) | static_cast<uint8_t>(bound));
     }
 
     [[nodiscard]] int hashfull() const noexcept {
@@ -471,12 +498,14 @@ struct SearchHeuristics {
     std::array<std::array<Move, 2>, kMaxPly> killers{};
     // countermoves[piece_12][to_64]
     std::array<std::array<Move, 64>, 13> countermoves{};
-    // main_history[color_2][from_64][to_64]
-    std::array<std::array<std::array<int32_t, 64>, 64>, 2> history{};
+    // main_history[color_2][from_64][to_64][from_threatened_2][to_threatened_2] (128 KB 威胁感知历史)
+    std::array<std::array<std::array<std::array<std::array<int16_t, 2>, 2>, 64>, 64>, 2> history{};
     // conthist: ply-1 (对手上一轮走的棋)
-    std::array<std::array<std::array<std::array<int16_t, 64>, 13>, 64>, 13> conthist{};
+    std::array<std::array<std::array<std::array<int16_t, 64>, 12>, 64>, 12> conthist{};
     // conthist2: ply-2 (我方自身上一步走法形成的战略延续)
-    std::array<std::array<std::array<std::array<int16_t, 64>, 13>, 64>, 13> conthist2{};
+    std::array<std::array<std::array<std::array<int16_t, 64>, 12>, 64>, 12> conthist2{};
+    // conthist4: ply-4 (我方两步前走法形成的长程延续)
+    std::array<std::array<std::array<std::array<int16_t, 64>, 12>, 64>, 12> conthist4{};
     // capture_history[moved_piece_12][to_64][captured_type_6]
     std::array<std::array<std::array<int16_t, 6>, 64>, 12> capture_history{};
     // correction_history[color_2][16384] (兵型 + 白/黑非兵子力多源评估校准历史)
@@ -493,7 +522,11 @@ struct SearchHeuristics {
         for (auto& cm : countermoves) cm.fill(Move::null());
         for (auto& side_h : history) {
             for (auto& from_h : side_h) {
-                from_h.fill(0);
+                for (auto& to_h : from_h) {
+                    for (auto& ft : to_h) {
+                        ft.fill(0);
+                    }
+                }
             }
         }
         for (auto& pp : conthist) {
@@ -504,6 +537,13 @@ struct SearchHeuristics {
             }
         }
         for (auto& pp : conthist2) {
+            for (auto& ps : pp) {
+                for (auto& mp : ps) {
+                    mp.fill(0);
+                }
+            }
+        }
+        for (auto& pp : conthist4) {
             for (auto& ps : pp) {
                 for (auto& mp : ps) {
                     mp.fill(0);
@@ -521,8 +561,12 @@ struct SearchHeuristics {
     void age_history() noexcept {
         for (auto& side_h : history) {
             for (auto& from_h : side_h) {
-                for (auto& val : from_h) {
-                    val /= 2;
+                for (auto& to_h : from_h) {
+                    for (auto& ft : to_h) {
+                        for (auto& val : ft) {
+                            val /= 2;
+                        }
+                    }
                 }
             }
         }
@@ -536,6 +580,15 @@ struct SearchHeuristics {
             }
         }
         for (auto& pp : conthist2) {
+            for (auto& ps : pp) {
+                for (auto& mp : ps) {
+                    for (auto& val : mp) {
+                        val /= 2;
+                    }
+                }
+            }
+        }
+        for (auto& pp : conthist4) {
             for (auto& ps : pp) {
                 for (auto& mp : ps) {
                     for (auto& val : mp) {
@@ -602,6 +655,29 @@ struct SearchHeuristics {
         return 0;
     }
 
+    void update_conthist4(Piece prev_p, Square prev_sq, Piece moved_p, Square to_sq, int bonus) noexcept {
+        const auto pp = static_cast<size_t>(prev_p);
+        const auto ps = static_cast<size_t>(sq_index(prev_sq));
+        const auto mp = static_cast<size_t>(moved_p);
+        const auto ms = static_cast<size_t>(sq_index(to_sq));
+        if (pp < 12U && ps < 64U && mp < 12U && ms < 64U) {
+            int16_t& entry = conthist4[pp][ps][mp][ms];
+            const int clamped = std::clamp(bonus, -kMaxHistory, kMaxHistory);
+            entry += static_cast<int16_t>(clamped - (entry * std::abs(clamped)) / kMaxHistory);
+        }
+    }
+
+    [[nodiscard]] int32_t get_conthist4(Piece prev_p, Square prev_sq, Piece moved_p, Square to_sq) const noexcept {
+        const auto pp = static_cast<size_t>(prev_p);
+        const auto ps = static_cast<size_t>(sq_index(prev_sq));
+        const auto mp = static_cast<size_t>(moved_p);
+        const auto ms = static_cast<size_t>(sq_index(to_sq));
+        if (pp < 12U && ps < 64U && mp < 12U && ms < 64U) {
+            return conthist4[pp][ps][mp][ms];
+        }
+        return 0;
+    }
+
     void update_capture_history(Piece moved, Square to, PieceType captured, int bonus) noexcept {
         const auto p_idx = static_cast<size_t>(moved);
         const auto s_idx = static_cast<size_t>(sq_index(to));
@@ -648,14 +724,14 @@ struct SearchHeuristics {
         return Move::null();
     }
 
-    void update_history(Color c, Move m, int bonus) noexcept {
+    void update_history(Color c, Move m, int bonus, bool from_th = false, bool to_th = false) noexcept {
         const int clamped_bonus = std::clamp(bonus, -kMaxHistory, kMaxHistory);
-        int32_t& entry = history[static_cast<size_t>(c)][sq_index(m.from_sq())][sq_index(m.to_sq())];
-        entry += clamped_bonus - (entry * std::abs(clamped_bonus)) / kMaxHistory;
+        int16_t& entry = history[static_cast<size_t>(c)][sq_index(m.from_sq())][sq_index(m.to_sq())][from_th ? 1U : 0U][to_th ? 1U : 0U];
+        entry += static_cast<int16_t>(clamped_bonus - (static_cast<int>(entry) * std::abs(clamped_bonus)) / kMaxHistory);
     }
 
-    [[nodiscard]] int32_t get_history(Color c, Move m) const noexcept {
-        return history[static_cast<size_t>(c)][sq_index(m.from_sq())][sq_index(m.to_sq())];
+    [[nodiscard]] int32_t get_history(Color c, Move m, bool from_th = false, bool to_th = false) const noexcept {
+        return history[static_cast<size_t>(c)][sq_index(m.from_sq())][sq_index(m.to_sq())][from_th ? 1U : 0U][to_th ? 1U : 0U];
     }
 
     [[nodiscard]] int get_correction(Color c, uint64_t pawn_key, uint64_t np_w_key, uint64_t np_b_key) const noexcept {
@@ -726,7 +802,10 @@ public:
         Square prev_to = Square::None,
         Piece prev2_piece = Piece::None,
         Square prev2_to = Square::None,
-        bool captures_only = false) noexcept
+        bool captures_only = false,
+        Piece prev4_piece = Piece::None,
+        Square prev4_to = Square::None,
+        Bitboard enemy_threats = Bitboard(0ULL)) noexcept
         : pos_(pos),
         tt_move_(tt_move),
         ply_(ply),
@@ -735,6 +814,9 @@ public:
         prev_to_(prev_to),
         prev2_piece_(prev2_piece),
         prev2_to_(prev2_to),
+        prev4_piece_(prev4_piece),
+        prev4_to_(prev4_to),
+        enemy_threats_(enemy_threats),
         captures_only_(captures_only),
         stage_(PickerStage::TTMove)
     {
@@ -777,7 +859,7 @@ public:
 
                 case PickerStage::GoodCaptures: {
                     if (good_cap_idx_ < num_good_caps_) {
-                        const Move m = pick_best(good_captures_, good_cap_idx_, num_good_caps_);
+                        const Move m = pick_best(moves_, good_cap_idx_, num_good_caps_);
                         if (out_stage) *out_stage = PickerStage::GoodCaptures;
                         return m;
                     }
@@ -832,8 +914,8 @@ public:
                 }
 
                 case PickerStage::QuietMoves: {
-                    if (quiet_idx_ < num_quiets_) {
-                        const Move m = pick_best(quiets_, quiet_idx_, num_quiets_);
+                    if (quiet_idx_ < quiet_end_) {
+                        const Move m = pick_best(moves_, quiet_idx_, quiet_end_);
                         if (out_stage) *out_stage = PickerStage::QuietMoves;
                         return m;
                     }
@@ -842,8 +924,8 @@ public:
                 }
 
                 case PickerStage::BadCaptures: {
-                    if (bad_cap_idx_ < num_bad_caps_) {
-                        const Move m = pick_best(bad_captures_, bad_cap_idx_, num_bad_caps_);
+                    if (bad_cap_idx_ < MoveList::kMaxMoves) {
+                        const Move m = pick_best(moves_, bad_cap_idx_, MoveList::kMaxMoves);
                         if (out_stage) *out_stage = PickerStage::BadCaptures;
                         return m;
                     }
@@ -867,8 +949,11 @@ private:
     const SearchHeuristics& heuristics_;
     Piece                   prev_piece_    = Piece::None;
     Square                  prev_to_       = Square::None;
-    Piece                   prev2_piece_   = Piece::None;
-    Square                  prev2_to_      = Square::None;
+    Piece                   prev2_piece_ = Piece::None;
+    Square                  prev2_to_ = Square::None;
+    Piece                   prev4_piece_ = Piece::None;
+    Square                  prev4_to_ = Square::None;
+    Bitboard                enemy_threats_{ 0ULL };
     bool                    captures_only_ = false;
     PickerStage             stage_         = PickerStage::TTMove;
     bool                    generated_     = false;
@@ -877,14 +962,12 @@ private:
     Move killer2_      = Move::null();
     Move counter_move_ = Move::null();
 
-    MoveList raw_list_{};
-    std::array<ScoredMove, MoveList::kMaxMoves> good_captures_{};
-    std::array<ScoredMove, MoveList::kMaxMoves> quiets_{};
-    std::array<ScoredMove, MoveList::kMaxMoves> bad_captures_{};
+    MoveList raw_list_;
+    std::array<ScoredMove, MoveList::kMaxMoves> moves_;
 
     size_t num_good_caps_ = 0, good_cap_idx_ = 0;
-    size_t num_quiets_    = 0, quiet_idx_    = 0;
-    size_t num_bad_caps_  = 0, bad_cap_idx_  = 0;
+    size_t num_quiets_    = 0, quiet_idx_    = 0, quiet_end_ = 0;
+    size_t bad_cap_start_ = MoveList::kMaxMoves, bad_cap_idx_ = MoveList::kMaxMoves;
 
     [[nodiscard]] bool contains_raw_move(Move target) const noexcept {
         for (Move m : raw_list_) {
@@ -913,11 +996,11 @@ private:
         return arr[cur_idx++].move;
     }
 
-    // 若特殊安静走法（Killer / Countermove）存在于 quiets_ 池中，则将其提取出来避免重复搜索
+    // 若特殊安静走法（Killer / Countermove）存在于安静走法池中，则将其提取出来避免重复搜索
     [[nodiscard]] bool remove_quiet_move(Move target) noexcept {
-        for (size_t i = quiet_idx_; i < num_quiets_; ++i) {
-            if (quiets_[i].move == target) {
-                quiets_[i] = quiets_[--num_quiets_];
+        for (size_t i = 0; i < num_quiets_; ++i) {
+            if (raw_list_[i] == target) {
+                raw_list_[i] = raw_list_[--num_quiets_];
                 return true;
             }
         }
@@ -940,30 +1023,43 @@ private:
     // 延迟安静走法打分：仅在安静走法真正被需要时，才遍历打分
     void score_quiet_moves() noexcept {
         const Color us = pos_.side_to_move();
+        quiet_idx_ = num_good_caps_;
+        quiet_end_ = num_good_caps_ + num_quiets_;
         for (size_t i = 0; i < num_quiets_; ++i) {
-            const Move m = quiets_[i].move;
-            int32_t q_score = heuristics_.get_history(us, m);
+            const Move m = raw_list_[i];
+            int32_t q_score = heuristics_.get_history(
+                us, m, enemy_threats_.test(m.from_sq()), enemy_threats_.test(m.to_sq()));
             if (prev_piece_ != Piece::None && prev_to_ != Square::None) {
                 q_score += heuristics_.get_conthist(prev_piece_, prev_to_, pos_.piece_on(m.from_sq()), m.to_sq()) * 2;
             }
             if (prev2_piece_ != Piece::None && prev2_to_ != Square::None) {
                 q_score += heuristics_.get_conthist2(prev2_piece_, prev2_to_, pos_.piece_on(m.from_sq()), m.to_sq());
             }
+            if (prev4_piece_ != Piece::None && prev4_to_ != Square::None) {
+                q_score += heuristics_.get_conthist4(prev4_piece_, prev4_to_, pos_.piece_on(m.from_sq()), m.to_sq());
+            }
             const uint8_t to_f = file_of(m.to_sq());
             const uint8_t to_r = rank_of(m.to_sq());
             if (to_f >= 2U && to_f <= 5U && to_r >= 2U && to_r <= 5U) {
                 q_score += 32;
             }
-            quiets_[i].score = q_score;
+            moves_[quiet_idx_ + i] = ScoredMove{ m, q_score };
         }
     }
 
     void generate_and_partition() noexcept {
         generated_ = true;
-        generate_pseudo_legal_moves(pos_, raw_list_);
+        if (captures_only_) {
+            generate_captures(pos_, raw_list_);
+        }
+        else {
+            generate_pseudo_legal_moves(pos_, raw_list_);
+        }
         const Color us = pos_.side_to_move();
 
-        for (Move m : raw_list_) {
+        const size_t total = raw_list_.size();
+        for (size_t i = 0; i < total; ++i) {
+            const Move m = raw_list_[i];
             if (m == tt_move_) continue;
 
             if (m.is_capture() || m.is_promotion()) {
@@ -977,17 +1073,20 @@ private:
                 const bool is_obvious_good = (piece_value(pos_.piece_on(m.from_sq())) <= piece_value(victim_p));
 
                 if (m.is_promotion() || is_obvious_good || see_ge(pos_, m, 0)) {
-                    good_captures_[num_good_caps_++] = ScoredMove{ m, cap_score };
+                    moves_[num_good_caps_++] = ScoredMove{ m, cap_score };
                 }
                 else if (!captures_only_) {
-                    bad_captures_[num_bad_caps_++] = ScoredMove{ m, cap_score };
+                    moves_[--bad_cap_start_] = ScoredMove{ m, cap_score };
                 }
             }
             else if (!captures_only_) {
-                // 仅收集走法，分数赋 0，彻底省去 80% 节点的昂贵历史分计算！
-                quiets_[num_quiets_++] = ScoredMove{ m, 0 };
+                raw_list_[num_quiets_++] = m;
             }
         }
+        if (bad_cap_start_ < MoveList::kMaxMoves) {
+            std::reverse(moves_.begin() + static_cast<std::ptrdiff_t>(bad_cap_start_), moves_.end());
+        }
+        bad_cap_idx_ = bad_cap_start_;
     }
 };
 
@@ -1003,6 +1102,9 @@ struct SearchLimits {
     bool     is_ponder = false; // 后台思考模式
     int      contempt = 0;     // 藐视和棋分数（正数代表激进拒绝和棋，负数代表求和）
     int      thread_id = 0;     // 线程编号（0 为主线程，1..N-1 为辅助线程）
+    int      syzygy_probe_depth = 1;
+    bool     syzygy_50_move_rule = true;
+    int      syzygy_probe_limit = 7;
 };
 
 struct SearchStats {
@@ -1023,9 +1125,10 @@ struct SearchStats {
     uint64_t lmp_prunes       = 0;
     uint64_t lmr_researches   = 0;
     uint64_t singular_extends = 0;
+    uint64_t tbhits = 0;
 };
 
-// LMR 对数减深查找表（编译期或首次构造时初始化）
+// 1024 倍定点数 LMR 对数减深查找表（Fractional LMR）
 struct LmrTable {
     std::array<std::array<int, 64>, 64> reductions{};
 
@@ -1033,15 +1136,19 @@ struct LmrTable {
         for (int d = 1; d < 64; ++d) {
             for (int m = 1; m < 64; ++m) {
                 reductions[static_cast<size_t>(d)][static_cast<size_t>(m)] =
-                    static_cast<int>(0.88 + std::log(static_cast<double>(d)) * std::log(static_cast<double>(m)) / 1.84);
+                    static_cast<int>(1024.0 * (0.72 + std::log(static_cast<double>(d)) * std::log(static_cast<double>(m)) / 1.86));
             }
         }
     }
 
-    [[nodiscard]] int get(int depth, int move_count) const noexcept {
+    [[nodiscard]] int get_fixed(int depth, int move_count) const noexcept {
         const size_t d = static_cast<size_t>(std::clamp(depth, 0, 63));
         const size_t m = static_cast<size_t>(std::clamp(move_count, 0, 63));
         return reductions[d][m];
+    }
+
+    [[nodiscard]] int get(int depth, int move_count) const noexcept {
+        return (get_fixed(depth, move_count) + 512) >> 10;
     }
 };
 
@@ -1163,6 +1270,7 @@ public:
         for (auto& node : ctx_->node_stack) {
             node = PlyNodeState{};
         }
+        ctx_->root_move_nodes.fill(0ULL);
 
         int prev_score     = 0;
         Move best_root_mv  = Move::null();
@@ -1307,6 +1415,16 @@ public:
                         const int64_t drop_pct = low_time_budget ? 140 : 174;
                         target_soft = std::max(target_soft, (cur_soft_ms * drop_pct) / 100);
                     }
+
+                    // NodeTM: 根据根节点最佳着法占总节点的比例动态微调软时限
+                    if (is_main_thread && !best_root_mv.is_none() && stats_.nodes > 0) {
+                        const size_t best_idx = (static_cast<size_t>(sq_index(best_root_mv.from_sq())) << 6U) |
+                            static_cast<size_t>(sq_index(best_root_mv.to_sq()));
+                        const double best_frac = static_cast<double>(ctx_->root_move_nodes[best_idx]) /
+                            static_cast<double>(stats_.nodes);
+                        const double node_scale = std::clamp(1.38 - best_frac * 0.60, 0.85, 1.30);
+                        target_soft = static_cast<int64_t>(static_cast<double>(target_soft) * node_scale);
+                    }
                 }
 
                 // 硬时限安全红线保护：无论如何放大，绝不超出 hard_time - 25ms，防超时判负
@@ -1343,20 +1461,106 @@ public:
 
 private:
     struct PlyNodeState {
-        int    static_eval   = kValueNone;
-        Move   current_move  = Move::null();
-        Piece  moved_piece   = Piece::None;
-        Move   excluded_move = Move::null();
+        int                 static_eval = kValueNone;
+        Move                current_move = Move::null();
+        Piece               moved_piece = Piece::None;
+        Move                excluded_move = Move::null();
+        nnue::DirtyFeatures dirty{};
+        uint8_t             next_state_w = 0;
+        uint8_t             next_state_b = 0;
     };
 
     struct SearchContext {
         SearchHeuristics                                heuristics{};
         std::array<nnue::Accumulator, kMaxPly + 2>      acc_stack{};
         nnue::FinnyTable                                finny_table{};
-        std::array<PlyNodeState,      kMaxPly + 2>      node_stack{};
+        std::array<PlyNodeState, kMaxPly + 2>      node_stack{};
         std::array<std::array<Move, kMaxPly>, kMaxPly>  pv_table{};
         std::array<size_t, kMaxPly>                     pv_length{};
+        std::array<uint64_t, 4096>                      root_move_nodes{};
     };
+
+    void ensure_accumulator(const Position& pos, int ply) const noexcept {
+        auto& target = ctx_->acc_stack[static_cast<size_t>(ply)];
+        if (!target.computed_white) {
+            int anc = ply;
+            bool need_refresh = false;
+            while (anc > 0 && !ctx_->acc_stack[static_cast<size_t>(anc)].computed_white) {
+                --anc;
+                const auto& ns = ctx_->node_stack[static_cast<size_t>(anc)];
+                if (ns.dirty.white_king_moved) {
+                    need_refresh = true;
+                    break;
+                }
+            }
+            if (!need_refresh && ctx_->acc_stack[static_cast<size_t>(anc)].computed_white && (ply - anc) <= 8) {
+                const int anc_sb = ctx_->acc_stack[static_cast<size_t>(anc)].white_bucket / nnue::kNumKingBuckets;
+                for (int k = anc; k < ply; ++k) {
+                    if (static_cast<int>(ctx_->node_stack[static_cast<size_t>(k)].next_state_w) != anc_sb) {
+                        need_refresh = true;
+                        break;
+                    }
+                }
+                if (!need_refresh) {
+                    for (int k = anc; k < ply; ++k) {
+                        const auto& src = ctx_->acc_stack[static_cast<size_t>(k)];
+                        auto& dst = ctx_->acc_stack[static_cast<size_t>(k + 1)];
+                        dst.white_king_sq = src.white_king_sq;
+                        dst.white_bucket = src.white_bucket;
+                        dst.computed_white = true;
+                        evaluator_->apply_delta_perspective(
+                            Color::White, src.white_king_sq, src.white_bucket,
+                            ctx_->node_stack[static_cast<size_t>(k)].dirty, src.white, dst.white);
+                    }
+                }
+            }
+            else {
+                need_refresh = true;
+            }
+            if (need_refresh) {
+                evaluator_->refresh_perspective(pos, Color::White, target, &ctx_->finny_table);
+            }
+        }
+        if (!target.computed_black) {
+            int anc = ply;
+            bool need_refresh = false;
+            while (anc > 0 && !ctx_->acc_stack[static_cast<size_t>(anc)].computed_black) {
+                --anc;
+                const auto& ns = ctx_->node_stack[static_cast<size_t>(anc)];
+                if (ns.dirty.black_king_moved) {
+                    need_refresh = true;
+                    break;
+                }
+            }
+            if (!need_refresh && ctx_->acc_stack[static_cast<size_t>(anc)].computed_black && (ply - anc) <= 8) {
+                const int anc_sb = ctx_->acc_stack[static_cast<size_t>(anc)].black_bucket / nnue::kNumKingBuckets;
+                for (int k = anc; k < ply; ++k) {
+                    if (static_cast<int>(ctx_->node_stack[static_cast<size_t>(k)].next_state_b) != anc_sb) {
+                        need_refresh = true;
+                        break;
+                    }
+                }
+                if (!need_refresh) {
+                    for (int k = anc; k < ply; ++k) {
+                        const auto& src = ctx_->acc_stack[static_cast<size_t>(k)];
+                        auto& dst = ctx_->acc_stack[static_cast<size_t>(k + 1)];
+                        dst.black_king_sq = src.black_king_sq;
+                        dst.black_bucket = src.black_bucket;
+                        dst.computed_black = true;
+                        evaluator_->apply_delta_perspective(
+                            Color::Black, src.black_king_sq, src.black_bucket,
+                            ctx_->node_stack[static_cast<size_t>(k)].dirty, src.black, dst.black);
+                    }
+                }
+            }
+            else {
+                need_refresh = true;
+            }
+            if (need_refresh) {
+                evaluator_->refresh_perspective(pos, Color::Black, target, &ctx_->finny_table);
+            }
+        }
+    }
 
     std::shared_ptr<TranspositionTable> tt_;
     std::shared_ptr<nnue::Evaluator>    evaluator_;
@@ -1376,6 +1580,13 @@ private:
     }
     Color root_color_ = Color::White;
     int   nmp_min_ply_ = 0; // 高深度 NMP 验证搜索期间禁用空步剪枝的层数下限
+
+    // 50 步规则连续平滑衰减（Shuffling Damping）：不污染 TT 中存储的 raw_eval
+    [[nodiscard]] static constexpr int apply_rule50_damping(int eval, int halfmove_clock) noexcept {
+        if (eval == kValueNone || is_mate_score(eval)) return eval;
+        const int hmc = std::clamp(halfmove_clock, 0, 100);
+        return (eval * (200 - hmc)) / 200;
+    }
 
     // 动态计算当前节点和棋分（将 cp 换算为内部单位 208=100cp，解决 Negamax 奇偶层符号问题）
     [[nodiscard]] int draw_score(const Position& pos, int ply) const noexcept {
@@ -1419,7 +1630,7 @@ private:
             return;
         }
         const int64_t hard_ms = atomic_hard_ms_.load(std::memory_order_relaxed);
-        const uint64_t mask = (hard_ms > 0 && hard_ms < 1500) ? 255ULL : 2047ULL;
+        const uint64_t mask = (hard_ms > 0 && hard_ms < 1500) ? 1023ULL : 2047ULL;
         if ((stats_.nodes & mask) == 0ULL && hard_ms > 0 && !is_ponder_.load(std::memory_order_acquire)) {
             const int64_t elapsed = now_epoch_ms() - start_epoch_ms_.load(std::memory_order_relaxed);
             if (elapsed >= hard_ms) {
@@ -1442,7 +1653,41 @@ private:
     // ------------------------------------------------------------------------
     // 静态搜索 (Quiescence Search): Stand-pat 剪枝 + 吃子/升变搜索消除地平线效应
     // ------------------------------------------------------------------------
-    [[nodiscard]] int quiescence(Position& pos, int ply, int alpha, int beta, int qs_depth = 0) {
+    [[nodiscard]] static bool may_give_check(const Position& pos, Move m) noexcept {
+        if (m.is_promotion() || m.is_en_passant() || m.is_castling()) return true;
+        const Color us = pos.side_to_move();
+        const Bitboard enemy_k_bb = pos.pieces(~us, PieceType::King);
+        if (enemy_k_bb.empty()) return false;
+        const Square ksq = enemy_k_bb.lsb();
+        const Square from = m.from_sq();
+        const Square to   = m.to_sq();
+        const PieceType pt = piece_type(pos.piece_on(from));
+        const Bitboard occ_after = pos.occupancy() ^ Bitboard::from_square(from);
+        switch (pt) {
+            case PieceType::Pawn:
+                if (attacks::pawn_attacks(us, to).test(ksq)) return true;
+                break;
+            case PieceType::Knight:
+                if (attacks::knight_attacks(to).test(ksq)) return true;
+                break;
+            case PieceType::Bishop:
+                if (attacks::bishop_attacks(to, occ_after).test(ksq)) return true;
+                break;
+            case PieceType::Rook:
+                if (attacks::rook_attacks(to, occ_after).test(ksq)) return true;
+                break;
+            case PieceType::Queen:
+                if (attacks::queen_attacks(to, occ_after).test(ksq)) return true;
+                break;
+            case PieceType::King:
+                break;
+            default:
+                break;
+        }
+        return (attacks::rook_attacks(ksq, Bitboard(0ULL)) | attacks::bishop_attacks(ksq, Bitboard(0ULL))).test(from);
+    }
+
+    [[nodiscard]] int quiescence(Position& pos, int ply, int alpha, int beta, int qs_depth = 0, int known_in_check = -1) {
         if (ply > stats_.seldepth) {
             stats_.seldepth = ply;
         }
@@ -1456,10 +1701,11 @@ private:
         }
 
         if (ply >= kMaxPly - 1) {
+            ensure_accumulator(pos, ply);
             return apply_style_bias(pos, evaluator_->evaluate(pos, ctx_->acc_stack[static_cast<size_t>(ply)]));
         }
 
-        const bool is_in_check = in_check(pos);
+        const bool is_in_check = (known_in_check >= 0) ? (known_in_check != 0) : in_check(pos);
 
         // 1. 置换表探测
         TTEntry tte{};
@@ -1481,10 +1727,14 @@ private:
         int stand_pat = -kInfiniteScore;
         int best_score = -kInfiniteScore;
         if (!is_in_check) {
-            raw_stand_pat = (tte.bound() != TTBound::None && tte.static_eval != kValueNone)
-                ? static_cast<int>(tte.static_eval)
-                : evaluator_->evaluate(pos, ctx_->acc_stack[static_cast<size_t>(ply)]);
-            stand_pat = apply_style_bias(pos, raw_stand_pat);
+            if (tte.bound() != TTBound::None && tte.static_eval != kValueNone) {
+                raw_stand_pat = static_cast<int>(tte.static_eval);
+            }
+            else {
+                ensure_accumulator(pos, ply);
+                raw_stand_pat = evaluator_->evaluate(pos, ctx_->acc_stack[static_cast<size_t>(ply)]);
+            }
+            stand_pat = apply_style_bias(pos, apply_rule50_damping(raw_stand_pat, pos.halfmove_clock()));
             best_score = stand_pat;
 
             if (stand_pat >= beta) {
@@ -1504,15 +1754,25 @@ private:
 
         const bool allow_evasions = is_in_check;
         MovePicker picker(pos, tt_move, ply, ctx_->heuristics, prev_piece, prev_to, !allow_evasions);
+        bool pinned_computed = is_in_check;
+        Bitboard pinned(0ULL);
+        auto get_pinned = [&]() noexcept -> Bitboard {
+            if (!pinned_computed) {
+                pinned = compute_pinned(pos, pos.side_to_move());
+                pinned_computed = true;
+            }
+            return pinned;
+        };
 
         Move best_move = Move::null();
         int legal_moves = 0;
 
         while (true) {
-            const Move m = picker.next_move();
+            PickerStage stage = PickerStage::Done;
+            const Move m = picker.next_move(&stage);
             if (m.is_none()) break;
 
-            // Delta Pruning: 若非将军、非升变，且吃掉目标子加上 360 内部单位（约 1 兵）裕量仍不足以提升 alpha，则跳过
+            // Delta Pruning: 若非将军、非升变，且吃掉目标子加上 374 内部单位裕量仍不足以提升 alpha，则跳过
             if (!is_in_check && !m.is_promotion()) {
                 const int gain = m.is_en_passant()
                     ? piece_value(PieceType::Pawn)
@@ -1521,13 +1781,16 @@ private:
                     continue;
                 }
 
-                // QSearch SEE 剪枝：静止搜索坚决不搜亏损吃子 (SEE < 0)，直接剪枝且跳过合法性检测！
-                if (!see_ge(pos, m, 0)) {
+                // GoodCaptures 阶段在生成分类时已验证 see_ge(pos, m, 0)，仅对 TTMove 等其余阶段校验
+                if (stage != PickerStage::GoodCaptures && !see_ge(pos, m, 0)) {
                     continue;
                 }
             }
 
-            if (!is_legal(pos, m)) continue;
+            const Bitboard pin_bb = (is_in_check || piece_type(pos.piece_on(m.from_sq())) == PieceType::King || m.is_en_passant())
+                ? Bitboard(0ULL)
+                : get_pinned();
+            if (!is_legal(pos, m, pin_bb, is_in_check)) continue;
             ++legal_moves;
 
             // TT 硬件缓存行预取：提前将静止搜索子局面的 TT Cluster 拉入 L1 Cache
@@ -1542,8 +1805,12 @@ private:
             StateInfo st{};
             pos.make_move(m, st);
 
-            const nnue::DirtyFeatures df = nnue::extract_dirty_features(us, moved, m, st);
-            evaluator_->update_on_make_move(pos, df, ctx_->acc_stack[static_cast<size_t>(ply)], ctx_->acc_stack[static_cast<size_t>(ply + 1)], &ctx_->finny_table);
+            auto& child_acc = ctx_->acc_stack[static_cast<size_t>(ply + 1)];
+            child_acc.computed_white = false;
+            child_acc.computed_black = false;
+            ctx_->node_stack[static_cast<size_t>(ply)].dirty = nnue::extract_dirty_features(us, moved, m, st);
+            ctx_->node_stack[static_cast<size_t>(ply)].next_state_w = static_cast<uint8_t>(pos.k32h3_state_block(Color::White));
+            ctx_->node_stack[static_cast<size_t>(ply)].next_state_b = static_cast<uint8_t>(pos.k32h3_state_block(Color::Black));
 
             ctx_->node_stack[static_cast<size_t>(ply)].current_move = m;
             ctx_->node_stack[static_cast<size_t>(ply)].moved_piece  = moved;
@@ -1580,7 +1847,7 @@ private:
     // Alpha-Beta / PVS 主搜索核心 (含 RFP, NMP, Singular Extensions, LMP, LMR)
     // ------------------------------------------------------------------------
     template <bool IsPV>
-    [[nodiscard]] int pvs(Position& pos, int depth, int ply, int alpha, int beta, bool cut_node) {
+    [[nodiscard]] int pvs(Position& pos, int depth, int ply, int alpha, int beta, bool cut_node, int known_in_check = -1) {
         const auto ply_idx = static_cast<size_t>(ply);
         ctx_->pv_length[ply_idx] = ply_idx;
 
@@ -1593,7 +1860,7 @@ private:
 
         // 1. 叶节点进入 Quiescence Search
         if (depth <= 0) {
-            return quiescence(pos, ply, alpha, beta);
+            return quiescence(pos, ply, alpha, beta, 0, known_in_check);
         }
 
         check_time_and_limits();
@@ -1614,10 +1881,11 @@ private:
         }
 
         if (ply >= kMaxPly - 1) {
+            ensure_accumulator(pos, ply);
             return apply_style_bias(pos, evaluator_->evaluate(pos, ctx_->acc_stack[ply_idx]));
         }
 
-        const bool is_in_check = in_check(pos);
+        const bool is_in_check = (known_in_check >= 0) ? (known_in_check != 0) : in_check(pos);
 
         // 2. 置换表探测 (TT Probe)
         TTEntry tte{};
@@ -1626,9 +1894,9 @@ private:
         int  tt_score = kValueNone;
 
         if (excluded_move.is_none() && tt_->probe(pos.zobrist_key(), tte)) {
-            tt_hit   = true;
+            tt_hit = true;
             ++stats_.tt_hits;
-            tt_move  = tte.move();
+            tt_move = tte.move();
             tt_score = score_from_tt(tte.score, ply);
 
             // 非 PV 节点且 TT 深度充足时直接截断返回
@@ -1642,6 +1910,67 @@ private:
             }
         }
 
+        const bool tt_pv = IsPV || (tt_hit && tte.is_pv());
+
+        // 2.5 Syzygy WDL 残局库探测
+        const int tb_limit = std::min<int>(limits_.syzygy_probe_limit, static_cast<int>(TB_LARGEST));
+        const int piece_count = pos.occupancy().popcount();
+        if (!is_root &&
+            excluded_move.is_none() &&
+            tb_limit > 0 &&
+            pos.castling_rights() == CastlingRights::None &&
+            pos.halfmove_clock() == 0 &&
+            piece_count <= tb_limit &&
+            (depth >= limits_.syzygy_probe_depth || piece_count < tb_limit))
+        {
+            const unsigned ep_sq = (pos.ep_square() != Square::None) ? static_cast<unsigned>(sq_index(pos.ep_square())) : 0U;
+            const unsigned tb_res = tb_probe_wdl(
+                pos.pieces(Color::White).raw(),
+                pos.pieces(Color::Black).raw(),
+                (pos.pieces(Color::White, PieceType::King) | pos.pieces(Color::Black, PieceType::King)).raw(),
+                (pos.pieces(Color::White, PieceType::Queen) | pos.pieces(Color::Black, PieceType::Queen)).raw(),
+                (pos.pieces(Color::White, PieceType::Rook) | pos.pieces(Color::Black, PieceType::Rook)).raw(),
+                (pos.pieces(Color::White, PieceType::Bishop) | pos.pieces(Color::Black, PieceType::Bishop)).raw(),
+                (pos.pieces(Color::White, PieceType::Knight) | pos.pieces(Color::Black, PieceType::Knight)).raw(),
+                (pos.pieces(Color::White, PieceType::Pawn) | pos.pieces(Color::Black, PieceType::Pawn)).raw(),
+                0U,
+                0U,
+                ep_sq,
+                pos.side_to_move() == Color::White);
+
+            if (tb_res != TB_RESULT_FAILED) {
+                ++stats_.tbhits;
+                int tb_score = 0;
+                TTBound tb_bound = TTBound::Exact;
+                if (tb_res == TB_WIN) {
+                    tb_score = kTbWinScore - ply;
+                    tb_bound = TTBound::LowerBound;
+                }
+                else if (tb_res == TB_LOSS) {
+                    tb_score = -kTbWinScore + ply;
+                    tb_bound = TTBound::UpperBound;
+                }
+                else if (tb_res == TB_CURSED_WIN || tb_res == TB_BLESSED_LOSS) {
+                    tb_score = limits_.syzygy_50_move_rule
+                        ? draw_score(pos, ply)
+                        : (tb_res == TB_CURSED_WIN ? (kTbWinScore - ply) : (-kTbWinScore + ply));
+                    tb_bound = TTBound::Exact;
+                }
+                else {
+                    tb_score = draw_score(pos, ply);
+                    tb_bound = TTBound::Exact;
+                }
+
+                if (tb_bound == TTBound::Exact ||
+                    (tb_bound == TTBound::LowerBound && tb_score >= beta) ||
+                    (tb_bound == TTBound::UpperBound && tb_score <= alpha))
+                {
+                    tt_->store(pos.zobrist_key(), Move::null(), tb_score, kValueNone, std::min(kMaxPly - 1, depth + 6), tb_bound, ply);
+                    return tb_score;
+                }
+            }
+        }
+
         // 3. 静态评估计算与 Improving 趋势判定（raw_eval 存原始评估，static_eval 存校准后评估）
         int raw_eval = kValueNone;
         int static_eval = kValueNone;
@@ -1650,6 +1979,7 @@ private:
                 raw_eval = tte.static_eval;
             }
             else {
+                ensure_accumulator(pos, ply);
                 raw_eval = evaluator_->evaluate(pos, ctx_->acc_stack[ply_idx]);
             }
             // CorrHist 多源动态校准：结合兵型与双方非兵子力偏差修正 static_eval（绝不污染 raw_eval）
@@ -1658,16 +1988,23 @@ private:
                 compute_pawn_key(pos),
                 compute_non_pawn_key(pos, Color::White),
                 compute_non_pawn_key(pos, Color::Black));
-            static_eval = std::clamp(raw_eval + corr, -kMateThreshold + 1, kMateThreshold - 1);
+            const int damped_eval = apply_rule50_damping(raw_eval, pos.halfmove_clock());
+            static_eval = std::clamp(damped_eval + corr, -kMateThreshold + 1, kMateThreshold - 1);
             ctx_->node_stack[ply_idx].static_eval = static_eval;
         }
         else {
             ctx_->node_stack[ply_idx].static_eval = kValueNone;
         }
 
-        const bool improving = (!is_in_check && ply >= 2 &&
-            ctx_->node_stack[ply_idx - 2].static_eval != kValueNone &&
-            static_eval > ctx_->node_stack[ply_idx - 2].static_eval);
+        bool improving = false;
+        if (!is_in_check && static_eval != kValueNone) {
+            if (ply >= 2 && ctx_->node_stack[ply_idx - 2].static_eval != kValueNone) {
+                improving = (static_eval > ctx_->node_stack[ply_idx - 2].static_eval);
+            }
+            else if (ply >= 4 && ctx_->node_stack[ply_idx - 4].static_eval != kValueNone) {
+                improving = (static_eval > ctx_->node_stack[ply_idx - 4].static_eval);
+            }
+        }
 
         // 提前提取上一层与上上层历史走子（用于延续历史、反制走法与 ProbCut 排序）
         const Piece  prev_piece = (ply > 0) ? ctx_->node_stack[ply_idx - 1].moved_piece : Piece::None;
@@ -1677,6 +2014,10 @@ private:
         const Piece  prev2_piece = (ply >= 2) ? ctx_->node_stack[ply_idx - 2].moved_piece : Piece::None;
         const Square prev2_to = (ply >= 2 && !ctx_->node_stack[ply_idx - 2].current_move.is_none())
             ? ctx_->node_stack[ply_idx - 2].current_move.to_sq()
+            : Square::None;
+        const Piece  prev4_piece = (ply >= 4) ? ctx_->node_stack[ply_idx - 4].moved_piece : Piece::None;
+        const Square prev4_to = (ply >= 4 && !ctx_->node_stack[ply_idx - 4].current_move.is_none())
+            ? ctx_->node_stack[ply_idx - 4].current_move.to_sq()
             : Square::None;
 
         // 4. 非 PV、非将军、非奇异搜索下的前向剪枝 (ProbCut, Razoring, RFP & NMP)
@@ -1725,16 +2066,16 @@ private:
             if (depth <= 3 &&
                 static_eval != kValueNone &&
                 std::abs(alpha) < kMateThreshold &&
-                static_eval + 209 + 171 * depth <= alpha)
+                static_eval + 136 + 161 * depth <= alpha)
             {
-                const int q_score = quiescence(pos, ply, alpha, beta);
+                const int q_score = quiescence(pos, ply, alpha, beta, 0, is_in_check ? 1 : 0);
                 if (q_score <= alpha) {
                     return q_score; // 连吃子反抗都救不回局势，直接把整棵子树一刀切掉！
                 }
             }
 
             // (A) RFP (Reverse Futility Pruning / 静态空步剪枝)
-            const int rfp_margin = (improving ? 102 : 129) * depth;
+            const int rfp_margin = (improving ? 84 : 151) * depth;
             if (depth <= 8 &&
                 static_eval - rfp_margin >= beta &&
                 std::abs(beta) < kMateThreshold &&
@@ -1761,18 +2102,17 @@ private:
                 StateInfo null_st{};
                 NullMoveGuard null_guard(pos, null_st);
                 if (null_guard.active()) {
-                    // 零拷贝优化：空步盘面棋子完全不动，子层直接复用当前层累加器，消灭 2KB 冗余 memcpy
-                    ctx_->acc_stack[ply_idx + 1].white = ctx_->acc_stack[ply_idx].white;
-                    ctx_->acc_stack[ply_idx + 1].black = ctx_->acc_stack[ply_idx].black;
-                    ctx_->acc_stack[ply_idx + 1].white_king_sq = ctx_->acc_stack[ply_idx].white_king_sq;
-                    ctx_->acc_stack[ply_idx + 1].black_king_sq = ctx_->acc_stack[ply_idx].black_king_sq;
-                    ctx_->acc_stack[ply_idx + 1].computed_white = ctx_->acc_stack[ply_idx].computed_white;
-                    ctx_->acc_stack[ply_idx + 1].computed_black = ctx_->acc_stack[ply_idx].computed_black;
+                    // Lazy NNUE：空步走子不拷贝 4KB 累加器，仅记录空 DirtyFeatures
+                    ctx_->acc_stack[ply_idx + 1].computed_white = false;
+                    ctx_->acc_stack[ply_idx + 1].computed_black = false;
+                    ctx_->node_stack[ply_idx].dirty = nnue::DirtyFeatures{};
+                    ctx_->node_stack[ply_idx].next_state_w = static_cast<uint8_t>(pos.k32h3_state_block(Color::White));
+                    ctx_->node_stack[ply_idx].next_state_b = static_cast<uint8_t>(pos.k32h3_state_block(Color::Black));
 
                     ctx_->node_stack[ply_idx].current_move = Move::null();
                     ctx_->node_stack[ply_idx].moved_piece = Piece::None;
 
-                    const int null_score = -pvs<false>(pos, null_depth, ply + 1, -beta, -beta + 1, !cut_node);
+                    const int null_score = -pvs<false>(pos, null_depth, ply + 1, -beta, -beta + 1, !cut_node, 0);
                     null_guard.undo();
 
                     if (is_stopped()) return 0;
@@ -1784,7 +2124,7 @@ private:
                         }
                         // 高深度验证搜索：禁用当前子树 NMP，确认不走棋依然 >= beta 再截断
                         nmp_min_ply_ = ply + (3 * (depth - r)) / 4;
-                        const int verify_score = pvs<false>(pos, depth - r, ply, beta - 1, beta, false);
+                        const int verify_score = pvs<false>(pos, depth - r, ply, beta - 1, beta, false, is_in_check ? 1 : 0);
                         nmp_min_ply_ = 0;
 
                         if (is_stopped()) return 0;
@@ -1803,7 +2143,17 @@ private:
             --depth;
         }
 
-        MovePicker picker(pos, tt_move, ply, ctx_->heuristics, prev_piece, prev_to, prev2_piece, prev2_to, false);
+        const Bitboard enemy_threats = compute_attacked_squares(pos, ~pos.side_to_move());
+        MovePicker picker(pos, tt_move, ply, ctx_->heuristics, prev_piece, prev_to, prev2_piece, prev2_to, false, prev4_piece, prev4_to, enemy_threats);
+        bool pinned_computed = is_in_check;
+        Bitboard pinned(0ULL);
+        auto get_pinned = [&]() noexcept -> Bitboard {
+            if (!pinned_computed) {
+                pinned = compute_pinned(pos, pos.side_to_move());
+                pinned_computed = true;
+            }
+            return pinned;
+        };
 
         int  best_score = -kInfiniteScore;
         Move best_move = Move::null();
@@ -1812,8 +2162,15 @@ private:
         int  quiet_count = 0;
         const int orig_alpha = alpha;
 
-        std::array<Move, 64> searched_quiets{};
-        size_t num_searched_quiets = 0;
+        struct SearchedCapture {
+            Move      move     = Move::null();
+            Piece     moved    = Piece::None;
+            PieceType captured = PieceType::None;
+        };
+        std::array<Move, 64>            searched_quiets;
+        size_t                          num_searched_quiets = 0;
+        std::array<SearchedCapture, 32> searched_captures;
+        size_t                          num_searched_captures = 0;
 
         while (true) {
             PickerStage stage = PickerStage::Done;
@@ -1826,10 +2183,12 @@ private:
 
             // 1. 剪枝安全屏障：首个候选走法（move_count == 1）以及将军局面严禁任何前向剪枝！
             if (!IsPV && !is_in_check && move_count > 1 && best_score > -kMateThreshold) {
+                const int base_lmr_r = (depth >= 3) ? kLmrTable.get(depth, std::max(1, legal_moves + 1)) : 0;
+                const int lmr_depth  = std::max(0, depth - 1 - base_lmr_r);
 
-                // (C1) FP (Futility Pruning): 动态估值差距剪枝
-                if (is_quiet && depth <= 8) {
-                    const int fp_margin = (improving ? 182 : 144) * depth;
+                // (C1) FP (Futility Pruning): 基于 lmr_depth 的动态估值差距剪枝（按 208=1兵 尺度放宽底数与斜率防中层过剪）
+                if (is_quiet && lmr_depth <= 7) {
+                    const int fp_margin = (improving ? 217 : 214) + (improving ? 239 : 157) * lmr_depth;
                     if (static_eval != kValueNone && static_eval + fp_margin <= alpha) {
                         continue;
                     }
@@ -1837,14 +2196,14 @@ private:
 
                 // (C1.5) Quiet SEE Pruning: 过滤白送子的劣质安静走法
                 if (is_quiet && depth <= 8) {
-                    if (!see_ge(pos, m, -34 * depth * depth)) {
+                    if (!see_ge(pos, m, -43 * depth * depth)) {
                         continue;
                     }
                 }
 
                 // (C1.6) Bad Capture SEE Pruning: 过滤白送大子的严重亏子吃子
                 if (stage == PickerStage::BadCaptures && depth <= 6) {
-                    if (!see_ge(pos, m, -112 * depth)) {
+                    if (!see_ge(pos, m, -140 * depth)) {
                         continue;
                     }
                 }
@@ -1858,14 +2217,15 @@ private:
                     }
                 }
 
-                // (C3) History Pruning (历史表综合负反馈剪枝)
-                if (is_quiet && depth <= 4) {
-                    int32_t total_h = ctx_->heuristics.get_history(pos.side_to_move(), m);
+                // (C3) History Pruning (基于 lmr_depth 的历史表综合负反馈剪枝)
+                if (is_quiet && lmr_depth <= 4) {
+                    int32_t total_h = ctx_->heuristics.get_history(
+                        pos.side_to_move(), m, enemy_threats.test(m.from_sq()), enemy_threats.test(m.to_sq()));
                     if (prev_piece != Piece::None && prev_to != Square::None) {
                         total_h += ctx_->heuristics.get_conthist(prev_piece, prev_to, pos.piece_on(m.from_sq()), m.to_sq()) * 2;
                     }
                     // 仅当包含延续历史在内的综合历史表现极度恶劣时才剪枝，杜绝误杀防守反击妙手
-                    if (total_h < -2606 * depth) {
+                    if (total_h < -2418 * (lmr_depth + 1)) {
                         continue;
                     }
                 }
@@ -1873,7 +2233,10 @@ private:
 
             // 2. 只有通过了上面所有剪枝、真正需要深入搜索的走法，才进行合法性检查！
             // 大幅规避了对被剪枝安静走法的昂贵射线计算
-            if (!is_legal(pos, m)) continue;
+            const Bitboard pin_bb = (is_in_check || piece_type(pos.piece_on(m.from_sq())) == PieceType::King || m.is_en_passant())
+                ? Bitboard(0ULL)
+                : get_pinned();
+            if (!is_legal(pos, m, pin_bb, is_in_check)) continue;
             ++legal_moves;
             if (is_quiet) ++quiet_count;
             ++stats_.nodes;
@@ -1896,7 +2259,7 @@ private:
                 const int singular_depth = (depth - 1) / 2;
 
                 ctx_->node_stack[ply_idx].excluded_move = m;
-                const int se_score = pvs<false>(pos, singular_depth, ply, singular_beta - 1, singular_beta, cut_node);
+                const int se_score = pvs<false>(pos, singular_depth, ply, singular_beta - 1, singular_beta, cut_node, is_in_check ? 1 : 0);
                 ctx_->node_stack[ply_idx].excluded_move = Move::null();
 
                 if (is_stopped()) return 0;
@@ -1920,17 +2283,34 @@ private:
                 }
             }
 
-            // 在执行走子前快速判定该步是否不亏子（好吃子阶段免测直接放行）
-            const bool is_see_good = (stage == PickerStage::GoodCaptures) || see_ge(pos, m, 0);
-
-            // 执行走子并增量更新子层 NNUE 累加器
+            // 惰性 SEE 判定：仅在确实可能触发将军延伸 (depth<=6) 或通路兵延伸 (depth<=8) 时才在走子前测 see_ge
             const Color us = pos.side_to_move();
             const Piece moved = pos.piece_on(m.from_sq());
+            bool is_see_good = (stage == PickerStage::GoodCaptures);
+            if (!is_see_good && extension == 0) {
+                const bool need_check_see = (depth <= 6 && may_give_check(pos, m));
+                const uint8_t to_r = rank_of(m.to_sq());
+                const bool need_pawn_see =
+#if SPARKFISH_RESTRICT_PASSED_PAWN_EXT
+                    (depth <= 8 && piece_type(moved) == PieceType::Pawn &&
+                     ((us == Color::White && to_r >= 5U) || (us == Color::Black && to_r <= 2U)));
+#else
+                    false;
+#endif
+                if (need_check_see || need_pawn_see) {
+                    is_see_good = see_ge(pos, m, 0);
+                }
+            }
             StateInfo st{};
             pos.make_move(m, st);
 
-            const nnue::DirtyFeatures df = nnue::extract_dirty_features(us, moved, m, st);
-            evaluator_->update_on_make_move(pos, df, ctx_->acc_stack[ply_idx], ctx_->acc_stack[ply_idx + 1], &ctx_->finny_table);
+            auto& child_acc = ctx_->acc_stack[ply_idx + 1];
+            child_acc.computed_white = false;
+            child_acc.computed_black = false;
+            ctx_->node_stack[ply_idx].dirty = nnue::extract_dirty_features(us, moved, m, st);
+            ctx_->node_stack[ply_idx].next_state_w = static_cast<uint8_t>(pos.k32h3_state_block(Color::White));
+            ctx_->node_stack[ply_idx].next_state_b = static_cast<uint8_t>(pos.k32h3_state_block(Color::Black));
+            const uint64_t root_nodes_before = is_root ? stats_.nodes : 0ULL;
 
             ctx_->node_stack[ply_idx].current_move = m;
             ctx_->node_stack[ply_idx].moved_piece = moved;
@@ -1940,8 +2320,12 @@ private:
                 extension = 1;
             }
 
-            // (D2) Passed Pawn Push Extension (仅对真·通路兵逼近第 6/7 横线强力延伸)
-            if (extension == 0 && piece_type(moved) == PieceType::Pawn) {
+            // (D2) Passed Pawn Push Extension (收紧至中浅层且不白送兵，高深度交由奇异延伸与大网接管)
+            if (extension == 0 && piece_type(moved) == PieceType::Pawn
+#if SPARKFISH_RESTRICT_PASSED_PAWN_EXT
+                && depth <= 8 && is_see_good
+#endif
+                ) {
                 const uint8_t to_r = rank_of(m.to_sq());
                 if (((us == Color::White && to_r >= 5U) || (us == Color::Black && to_r <= 2U)) &&
                     is_passed_pawn(pos, m.to_sq(), us)) {
@@ -1955,54 +2339,76 @@ private:
             // (E) PVS + LMR (Late Move Reductions / 晚步对数减深)
             if (legal_moves == 1) {
                 // 第一个走法使用全窗口搜索
-                score = -pvs<IsPV>(pos, new_depth, ply + 1, -beta, -alpha, false);
+                score = -pvs<IsPV>(pos, new_depth, ply + 1, -beta, -alpha, false, gives_check ? 1 : 0);
             } else {
                 int reduction = 0;
-                if (depth >= 3 && legal_moves >= (IsPV ? 4 : 2) && (is_quiet || stage == PickerStage::BadCaptures)) {
-                    reduction = kLmrTable.get(depth, legal_moves);
-                    if (IsPV) --reduction;
-                    if (gives_check) --reduction;
-                    if (stage == PickerStage::Killer1 || stage == PickerStage::Killer2 || stage == PickerStage::CounterMove) {
-                        --reduction;
-                    }
-                    if (!improving) ++reduction;
-                    if (cut_node)   ++reduction;
+                const bool can_lmr_quiet = is_quiet && depth >= 3 && legal_moves >= (IsPV ? 4 : 2);
+                const bool can_lmr_bad_cap = (stage == PickerStage::BadCaptures) && depth >= 3 && legal_moves >= (IsPV ? 4 : 2);
+#if SPARKFISH_USE_CAPTURE_LMR
+                const bool can_lmr_good_cap = (stage == PickerStage::GoodCaptures) && !IsPV && !m.is_promotion() && depth >= 4 && legal_moves >= 2;
+#else
+                const bool can_lmr_good_cap = false;
+#endif
 
-                    // 1. 吃子走法（如劣吃子 BadCaptures）限制最大减深幅度不超过 2 层，防范弃子杀局被漏算
-                    if (m.is_capture()) {
+                if (can_lmr_quiet || can_lmr_bad_cap || can_lmr_good_cap) {
+                    int r = kLmrTable.get_fixed(depth, legal_moves);
+
+                    if (can_lmr_good_cap) {
+                        // GoodCaptures 保守版轻度 LMR：基础减半 + 吃子历史连续微调，上限封顶 2 层
+                        r /= 2;
+                        if (tt_pv)       r -= 1024;
+                        if (gives_check) r -= 1024;
+                        if (!improving)  r += 512;
+                        if (cut_node)    r += 512;
+                        const PieceType cap_pt = m.is_en_passant() ? PieceType::Pawn : piece_type(st.captured_piece);
+                        if (cap_pt != PieceType::None) {
+                            r -= (ctx_->heuristics.get_capture_history(moved, m.to_sq(), cap_pt) * 184) >> 10;
+                        }
+                        reduction = (r + 512) >> 10;
                         reduction = std::min(reduction, 2);
                     }
-
-                    // 2. 结合主历史与 1-ply / 2-ply 延续历史共同微调减深幅度
-                    if (is_quiet) {
-                        int32_t total_hist = ctx_->heuristics.get_history(us, m);
-                        if (prev_piece != Piece::None && prev_to != Square::None) {
-                            total_hist += ctx_->heuristics.get_conthist(prev_piece, prev_to, moved, m.to_sq()) * 2;
+                    else {
+                        if (tt_pv)       r -= 1024;
+                        if (gives_check) r -= 1024;
+                        if (stage == PickerStage::Killer1 || stage == PickerStage::Killer2 || stage == PickerStage::CounterMove) {
+                            r -= 1024;
                         }
-                        if (prev2_piece != Piece::None && prev2_to != Square::None) {
-                            total_hist += ctx_->heuristics.get_conthist2(prev2_piece, prev2_to, moved, m.to_sq());
+                        if (!improving)  r += 1024;
+                        if (cut_node)    r += 1024;
+
+                        if (is_quiet) {
+                            // 1024 定点数连续历史微调（消除 4096 整除阶梯断层）
+                            int32_t total_hist = ctx_->heuristics.get_history(
+                                us, m, enemy_threats.test(m.from_sq()), enemy_threats.test(m.to_sq()));
+                            if (prev_piece != Piece::None && prev_to != Square::None) {
+                                total_hist += ctx_->heuristics.get_conthist(prev_piece, prev_to, moved, m.to_sq()) * 2;
+                            }
+                            if (prev2_piece != Piece::None && prev2_to != Square::None) {
+                                total_hist += ctx_->heuristics.get_conthist2(prev2_piece, prev2_to, moved, m.to_sq());
+                            }
+                            if (prev4_piece != Piece::None && prev4_to != Square::None) {
+                                total_hist += ctx_->heuristics.get_conthist4(prev4_piece, prev4_to, moved, m.to_sq());
+                            }
+                            r -= (total_hist * 202) >> 10;
+                            reduction = (r + 512) >> 10;
+                            reduction = std::min(reduction, depth / 2 + 1);
                         }
-                        reduction -= total_hist / 4096;
-                        // 历史分分级严惩：对战术恶劣走法追加 1~2 层深度减深
-                        //if (total_hist < -4000) ++reduction;
-                        //if (total_hist < -8000) ++reduction;
-                        //if (total_hist > 4000 && reduction > 0) --reduction;
-                    }
-
-                    // 3. 劣质吃子（Bad Captures）加重减深
-                    if (stage == PickerStage::BadCaptures) {
-                        ++reduction;
-                    }
-
-                    // 限制安静走法最大减深幅度，防止浅中层关键安静步直接跌出主搜索视野
-                    if (is_quiet) {
-                        reduction = std::min(reduction, depth / 2 + 1);
+                        else {
+                            // BadCaptures: 加重 1 层并结合吃子历史微调，上限放宽至 3 层
+                            r += 1024;
+                            const PieceType cap_pt = m.is_en_passant() ? PieceType::Pawn : piece_type(st.captured_piece);
+                            if (cap_pt != PieceType::None) {
+                                r -= (ctx_->heuristics.get_capture_history(moved, m.to_sq(), cap_pt) * 184) >> 10;
+                            }
+                            reduction = (r + 512) >> 10;
+                            reduction = std::min(reduction, 3);
+                        }
                     }
 
                     // 威胁升变的过河强力兵推进豁免减深
                     const bool is_dangerous_pawn = (piece_type(moved) == PieceType::Pawn &&
                         ((us == Color::White && rank_of(m.to_sq()) >= 5U) ||
-                         (us == Color::Black && rank_of(m.to_sq()) <= 2U)));
+                            (us == Color::Black && rank_of(m.to_sq()) <= 2U)));
                     if (is_dangerous_pawn) {
                         reduction = 0;
                     }
@@ -2011,28 +2417,44 @@ private:
                 }
 
                 // 1) 减深零宽窗口探测 (LMR + Zero-Window)
-                score = -pvs<false>(pos, new_depth - reduction, ply + 1, -alpha - 1, -alpha, true);
+                score = -pvs<false>(pos, new_depth - reduction, ply + 1, -alpha - 1, -alpha, true, gives_check ? 1 : 0);
 
                 // 2) 若减深搜索突破 alpha，必须消除减深幻觉：在正常完整深度 new_depth 下重搜！
                 if (reduction > 0 && score > alpha) {
                     ++stats_.lmr_researches;
-                    score = -pvs<false>(pos, new_depth, ply + 1, -alpha - 1, -alpha, !cut_node);
+                    score = -pvs<false>(pos, new_depth, ply + 1, -alpha - 1, -alpha, !cut_node, gives_check ? 1 : 0);
                 }
 
                 // 3) 若在 PV 节点上零宽初搜依然突破 alpha（且未超过 beta 发生截断），展开全窗口重搜
                 if constexpr (IsPV) {
                     if (score > alpha && score < beta) {
-                        score = -pvs<true>(pos, new_depth, ply + 1, -beta, -alpha, false);
+                        score = -pvs<true>(pos, new_depth, ply + 1, -beta, -alpha, false, gives_check ? 1 : 0);
                     }
                 }
             }
 
             pos.undo_move(m, st);
 
+            if constexpr (IsPV) {
+                if (is_root) {
+                    const size_t r_idx = (static_cast<size_t>(sq_index(m.from_sq())) << 6U) |
+                        static_cast<size_t>(sq_index(m.to_sq()));
+                    ctx_->root_move_nodes[r_idx] += (stats_.nodes - root_nodes_before);
+                }
+            }
+
             if (is_stopped()) return 0;
 
             if (is_quiet && num_searched_quiets < searched_quiets.size()) {
                 searched_quiets[num_searched_quiets++] = m;
+            }
+            else if (m.is_capture() && num_searched_captures < searched_captures.size()) {
+                const PieceType cap_pt = m.is_en_passant()
+                    ? PieceType::Pawn
+                    : piece_type(pos.piece_on(m.to_sq()));
+                if (cap_pt != PieceType::None) {
+                    searched_captures[num_searched_captures++] = SearchedCapture{ m, moved, cap_pt };
+                }
             }
 
             if (score > best_score) {
@@ -2053,15 +2475,22 @@ private:
                                 ctx_->heuristics.update_countermove(prev_piece, prev_to, m);
                             }
                             const int bonus = std::min(2400, 350 * depth - 200);
-                            ctx_->heuristics.update_history(us, m, bonus);
+                            ctx_->heuristics.update_history(
+                                us, m, bonus, enemy_threats.test(m.from_sq()), enemy_threats.test(m.to_sq()));
                             if (prev_piece != Piece::None && prev_to != Square::None) {
                                 ctx_->heuristics.update_conthist(prev_piece, prev_to, moved, m.to_sq(), bonus);
                             }
                             if (prev2_piece != Piece::None && prev2_to != Square::None) {
                                 ctx_->heuristics.update_conthist2(prev2_piece, prev2_to, moved, m.to_sq(), bonus);
                             }
+                            if (prev4_piece != Piece::None && prev4_to != Square::None) {
+                                ctx_->heuristics.update_conthist4(prev4_piece, prev4_to, moved, m.to_sq(), bonus);
+                            }
                             for (size_t q = 0; q + 1 < num_searched_quiets; ++q) {
-                                ctx_->heuristics.update_history(us, searched_quiets[q], -bonus);
+                                ctx_->heuristics.update_history(
+                                    us, searched_quiets[q], -bonus,
+                                    enemy_threats.test(searched_quiets[q].from_sq()),
+                                    enemy_threats.test(searched_quiets[q].to_sq()));
                                 const Piece prev_q_moved = pos.piece_on(searched_quiets[q].from_sq());
                                 if (prev_piece != Piece::None && prev_to != Square::None) {
                                     ctx_->heuristics.update_conthist(prev_piece, prev_to, prev_q_moved, searched_quiets[q].to_sq(), -bonus);
@@ -2069,15 +2498,38 @@ private:
                                 if (prev2_piece != Piece::None && prev2_to != Square::None) {
                                     ctx_->heuristics.update_conthist2(prev2_piece, prev2_to, prev_q_moved, searched_quiets[q].to_sq(), -bonus);
                                 }
+                                if (prev4_piece != Piece::None && prev4_to != Square::None) {
+                                    ctx_->heuristics.update_conthist4(prev4_piece, prev4_to, prev_q_moved, searched_quiets[q].to_sq(), -bonus);
+                                }
+                            }
+                            // 安静步截断区：对先前失败的吃子走法给予较温和的半额负反馈，避免过度误伤战术吃子
+                            const int cap_malus_on_quiet = -(bonus / 2);
+                            for (size_t c = 0; c < num_searched_captures; ++c) {
+                                ctx_->heuristics.update_capture_history(
+                                    searched_captures[c].moved,
+                                    searched_captures[c].move.to_sq(),
+                                    searched_captures[c].captured,
+                                    cap_malus_on_quiet);
                             }
                         }
                         else if (m.is_capture()) {
-                            // ▼▼▼ 新增部分：若引发截断的是吃子，记录到吃子历史表中 ▼▼▼
-                            const Piece victim_p = m.is_en_passant()
-                                ? make_piece(~us, PieceType::Pawn)
-                                : pos.piece_on(m.to_sq());
+                            // 吃子截断区：当前截断吃子给全额正反馈，先前失败吃子给全额负反馈（含过路兵处理）
+                            const PieceType victim_pt = m.is_en_passant()
+                                ? PieceType::Pawn
+                                : piece_type(pos.piece_on(m.to_sq()));
                             const int bonus = std::min(2400, 350 * depth - 200);
-                            ctx_->heuristics.update_capture_history(moved, m.to_sq(), piece_type(victim_p), bonus);
+                            if (victim_pt != PieceType::None) {
+                                ctx_->heuristics.update_capture_history(moved, m.to_sq(), victim_pt, bonus);
+                            }
+                            const int cap_malus_on_capture = -bonus;
+                            for (size_t c = 0; c < num_searched_captures; ++c) {
+                                if (searched_captures[c].move == m) continue;
+                                ctx_->heuristics.update_capture_history(
+                                    searched_captures[c].moved,
+                                    searched_captures[c].move.to_sq(),
+                                    searched_captures[c].captured,
+                                    cap_malus_on_capture);
+                            }
                         }
                         break;
                     }
@@ -2098,7 +2550,7 @@ private:
             const TTBound bound = (best_score >= beta)
                 ? TTBound::LowerBound
                 : (best_score > orig_alpha ? TTBound::Exact : TTBound::UpperBound);
-            tt_->store(pos.zobrist_key(), best_move, best_score, raw_eval, depth, bound, ply);
+            tt_->store(pos.zobrist_key(), best_move, best_score, raw_eval, depth, bound, ply, tt_pv);
 
             // 更新多源 CorrHist 评估校准历史
             if (!is_in_check && static_eval != kValueNone && !is_mate_score(best_score)) {

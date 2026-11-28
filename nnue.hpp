@@ -16,9 +16,7 @@
 #include <fstream>
 #include <memory>
 #include <vector>
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
-#endif
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -28,36 +26,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#endif
-
-#if !defined(_WIN32) && defined(SPARKFISH_EMBED_NNUE)
-extern "C" {
-    extern const uint8_t sparkfish_embedded_nnue_start[];
-    extern const uint8_t sparkfish_embedded_nnue_end[];
-}
-#if defined(__APPLE__)
-__asm__(
-    ".section __TEXT,__const\n"
-    ".balign 64\n"
-    ".globl _sparkfish_embedded_nnue_start\n"
-    "_sparkfish_embedded_nnue_start:\n"
-    ".incbin \"SparkfishV4.nnue\"\n"
-    ".globl _sparkfish_embedded_nnue_end\n"
-    "_sparkfish_embedded_nnue_end:\n"
-    ".section __TEXT,__text\n"
-);
-#else
-__asm__(
-    ".section .rodata\n"
-    ".balign 64\n"
-    ".global sparkfish_embedded_nnue_start\n"
-    "sparkfish_embedded_nnue_start:\n"
-    ".incbin \"SparkfishV4.nnue\"\n"
-    ".global sparkfish_embedded_nnue_end\n"
-    "sparkfish_embedded_nnue_end:\n"
-    ".previous\n"
-);
-#endif
 #endif
 
 namespace valkyrie::nnue {
@@ -252,6 +220,11 @@ struct NetworkParameters {
     const int b_p_count = b_pawns.popcount();
     const int total_pawns = w_p_count + b_p_count;
 
+    // 中局快路径：有兵、有马、且有车/后时，(A)~(E) 任何一条残局规则均不可能命中
+    if (total_pawns > 0 && (w_knights | b_knights).any() && (w_rooks | b_rooks | w_queens | b_queens).any()) {
+        return 64;
+    }
+
     // ------------------------------------------------------------------------
     // (A) 无兵特殊残局（材质不足 / 双马 / 双轻子对单轻子 / 车轻子理论和棋）
     // ------------------------------------------------------------------------
@@ -260,8 +233,20 @@ struct NetworkParameters {
         const int b_minors = b_knights.popcount() + b_bishops.popcount();
 
         if (w_rooks.empty() && b_rooks.empty()) {
+            constexpr uint64_t kDarkSquares = 0xAA55AA55AA55AA55ULL;
+            auto has_opp_bishops = [](Bitboard bb) noexcept -> bool {
+                return (bb.raw() & kDarkSquares) != 0ULL && (bb.raw() & ~kDarkSquares) != 0ULL;
+                };
+
             // KBK / KNK / KBKB (同或异色单轻子对单轻子): 材质不足绝对和棋
             if (w_minors <= 1 && b_minors <= 1) return 0;
+
+            // 纯同色格多象对单王 (如升变同色象): 无法控制异色格，绝对死和
+            if ((w_knights.empty() && b_minors == 0 && !has_opp_bishops(w_bishops)) ||
+                (b_knights.empty() && w_minors == 0 && !has_opp_bishops(b_bishops)))
+            {
+                return 0;
+            }
 
             // KNNK (双马对单王): 国际象棋规则下双马无法对孤王强制杀棋
             if ((w_knights.popcount() == 2 && w_bishops.empty() && b_minors == 0) ||
@@ -277,9 +262,14 @@ struct NetworkParameters {
                 return 4;
             }
 
-            // KBB vs KN / KBN vs KB / KBN vs KN / KBB vs KB (双轻子对单轻子)
+            // 双轻子对单轻子: 仅异色格双象对单马 (KBB vs KN) 为理论必胜，放行全额评估；
+            // 同色格双象对单马、KBN vs KB / KBN vs KN / KBB vs KB 均压缩为理论和棋
             if ((w_minors == 2 && b_minors == 1) || (b_minors == 2 && w_minors == 1)) {
-                return 8;
+                const bool w_kbb_vs_kn = (w_bishops.popcount() == 2 && has_opp_bishops(w_bishops) && b_knights.popcount() == 1);
+                const bool b_kbb_vs_kn = (b_bishops.popcount() == 2 && has_opp_bishops(b_bishops) && w_knights.popcount() == 1);
+                if (!w_kbb_vs_kn && !b_kbb_vs_kn) {
+                    return 8;
+                }
             }
         }
 
@@ -671,9 +661,6 @@ public:
         const DWORD sz = SizeofResource(h_mod, h_res);
         if (!ptr || sz == 0) return false;
         return load_network_from_memory(ptr, static_cast<size_t>(sz));
-#elif defined(SPARKFISH_EMBED_NNUE)
-        const size_t sz = static_cast<size_t>(::sparkfish_embedded_nnue_end - ::sparkfish_embedded_nnue_start);
-        return load_network_from_memory(::sparkfish_embedded_nnue_start, sz);
 #else
         return false; // 后续 Linux 跨平台时可在此对接 incbin / objcopy 符号
 #endif
@@ -772,6 +759,11 @@ public:
                 entry.valid = true;
             }
 
+            const int8_t* rem_rows[32];
+            const int8_t* add_rows[32];
+            size_t num_rem = 0;
+            size_t num_add = 0;
+
             for (size_t p_idx = 0; p_idx < 12; ++p_idx) {
                 const Piece p = static_cast<Piece>(p_idx);
                 const Bitboard cur_bb = pos.pieces(p);
@@ -784,42 +776,57 @@ public:
                 while (removed.any()) {
                     const Square sq = removed.pop_lsb();
                     const int feat_idx = k32h3_index(perspective, ksq, bucket, p, sq);
-                    const int8_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
-#if defined(__AVX2__)
-                    for (size_t i = 0; i < kFtHalfDims; i += 16) {
-                        __m128i w8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_row[i]));
-                        __m256i w16 = _mm256_cvtepi8_epi16(w8);
-                        __m256i a16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i]));
-                        a16 = _mm256_sub_epi16(a16, w16);
-                        _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i]), a16);
-                    }
-#else
-                    for (size_t i = 0; i < kFtHalfDims; ++i) {
-                        entry.acc[i] = static_cast<int16_t>(entry.acc[i] - static_cast<int16_t>(w_row[i]));
-                    }
-#endif
+                    rem_rows[num_rem++] = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
                 }
-
                 while (added.any()) {
                     const Square sq = added.pop_lsb();
                     const int feat_idx = k32h3_index(perspective, ksq, bucket, p, sq);
-                    const int8_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+                    add_rows[num_add++] = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+                }
+                entry.piece_bbs[p_idx] = cur_bb;
+            }
+
+            if (num_rem > 0 || num_add > 0) {
 #if defined(__AVX2__)
-                    for (size_t i = 0; i < kFtHalfDims; i += 16) {
-                        __m128i w8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_row[i]));
-                        __m256i w16 = _mm256_cvtepi8_epi16(w8);
-                        __m256i a16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i]));
-                        a16 = _mm256_add_epi16(a16, w16);
-                        _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i]), a16);
+                // 寄存器分块（每次 64 维 = 4 个 ymm）：只读写 entry.acc 一趟
+                for (size_t i = 0; i < kFtHalfDims; i += 64) {
+                    __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i]));
+                    __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 16]));
+                    __m256i a2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 32]));
+                    __m256i a3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 48]));
+                    for (size_t r = 0; r < num_rem; ++r) {
+                        const int8_t* w = rem_rows[r] + i;
+                        a0 = _mm256_sub_epi16(a0, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w))));
+                        a1 = _mm256_sub_epi16(a1, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 16))));
+                        a2 = _mm256_sub_epi16(a2, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 32))));
+                        a3 = _mm256_sub_epi16(a3, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 48))));
                     }
+                    for (size_t a = 0; a < num_add; ++a) {
+                        const int8_t* w = add_rows[a] + i;
+                        a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w))));
+                        a1 = _mm256_add_epi16(a1, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 16))));
+                        a2 = _mm256_add_epi16(a2, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 32))));
+                        a3 = _mm256_add_epi16(a3, _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 48))));
+                    }
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i]), a0);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 16]), a1);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 32]), a2);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 48]), a3);
+                }
 #else
+                for (size_t r = 0; r < num_rem; ++r) {
+                    const int8_t* w_row = rem_rows[r];
+                    for (size_t i = 0; i < kFtHalfDims; ++i) {
+                        entry.acc[i] = static_cast<int16_t>(entry.acc[i] - static_cast<int16_t>(w_row[i]));
+                    }
+                }
+                for (size_t a = 0; a < num_add; ++a) {
+                    const int8_t* w_row = add_rows[a];
                     for (size_t i = 0; i < kFtHalfDims; ++i) {
                         entry.acc[i] = static_cast<int16_t>(entry.acc[i] + static_cast<int16_t>(w_row[i]));
                     }
-#endif
                 }
-
-                entry.piece_bbs[p_idx] = cur_bb;
+#endif
             }
             vec = entry.acc;
         }
@@ -987,27 +994,70 @@ public:
         // 每个视角截断到 [0, 255]，前半区(256维)与后半区(256维)相乘并右移 9 位：
         // out[i] = (clamp(acc[i], 0, 255) * clamp(acc[i + 256], 0, 255)) >> 9 (范围 [0, 127])
         // Us 与 Them 拼接得到 512 维输入 ft_out
-        alignas(64) std::array<uint8_t, kFc0InDims> ft_out{};
+        alignas(64) std::array<uint8_t, kFc0InDims> ft_out;
 #if defined(__AVX2__)
+        struct NnzEntry {
+            alignas(16) uint16_t indices[8];
+        };
+        static constexpr auto kNnzTable = []() consteval {
+            std::array<NnzEntry, 256> tbl{};
+            for (size_t m = 0; m < 256; ++m) {
+                size_t cnt = 0;
+                for (uint16_t b = 0; b < 8; ++b) {
+                    if (m & (1U << b)) tbl[m].indices[cnt++] = b;
+                }
+            }
+            return tbl;
+        }();
+        static constexpr auto kPopcntTable = []() consteval {
+            std::array<uint8_t, 256> tbl{};
+            for (size_t m = 0; m < 256; ++m) {
+                uint8_t c = 0;
+                for (size_t b = 0; b < 8; ++b) {
+                    if (m & (1U << b)) ++c;
+                }
+                tbl[m] = c;
+            }
+            return tbl;
+        }();
+
         const __m256i zero   = _mm256_setzero_si256();
         const __m256i max255 = _mm256_set1_epi16(255);
+        uint16_t nnz_u[kFc0InDims / 8 + 8];
+        uint16_t nnz_t[kFc0InDims / 8 + 8];
+        size_t nnz_u_cnt = 0;
+        size_t nnz_t_cnt = 0;
 
-        for (size_t i = 0; i < kFtPairwiseOut; i += 16) {
-            __m256i u0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i]));
-            __m256i u1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i + kFtPairwiseOut]));
-            u0 = _mm256_min_epi16(_mm256_max_epi16(u0, zero), max255);
-            u1 = _mm256_min_epi16(_mm256_max_epi16(u1, zero), max255);
-            __m256i prod_u = _mm256_srli_epi16(_mm256_mullo_epi16(u0, u1), 9);
-            __m256i pack_u = _mm256_permute4x64_epi64(_mm256_packus_epi16(prod_u, prod_u), 0b00001000);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(&ft_out[i]), _mm256_castsi256_si128(pack_u));
+        for (size_t i = 0; i < kFtPairwiseOut; i += 32) {
+            __m256i u0_lo = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i])), zero), max255);
+            __m256i u1_lo = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i + kFtPairwiseOut])), zero), max255);
+            __m256i u0_hi = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i + 16])), zero), max255);
+            __m256i u1_hi = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i + kFtPairwiseOut + 16])), zero), max255);
+            __m256i prod_u_lo = _mm256_srli_epi16(_mm256_mullo_epi16(u0_lo, u1_lo), 9);
+            __m256i prod_u_hi = _mm256_srli_epi16(_mm256_mullo_epi16(u0_hi, u1_hi), 9);
+            __m256i pack_u = _mm256_permute4x64_epi64(_mm256_packus_epi16(prod_u_lo, prod_u_hi), 0b11011000);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&ft_out[i]), pack_u);
 
-            __m256i t0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i]));
-            __m256i t1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i + kFtPairwiseOut]));
-            t0 = _mm256_min_epi16(_mm256_max_epi16(t0, zero), max255);
-            t1 = _mm256_min_epi16(_mm256_max_epi16(t1, zero), max255);
-            __m256i prod_t = _mm256_srli_epi16(_mm256_mullo_epi16(t0, t1), 9);
-            __m256i pack_t = _mm256_permute4x64_epi64(_mm256_packus_epi16(prod_t, prod_t), 0b00001000);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(&ft_out[i + kFtPairwiseOut]), _mm256_castsi256_si128(pack_t));
+            const uint32_t mask_u = static_cast<uint32_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(pack_u, zero)))) & 0xFFU;
+            const __m128i base_u = _mm_set1_epi16(static_cast<int16_t>(i >> 2));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(&nnz_u[nnz_u_cnt]),
+                             _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(kNnzTable[mask_u].indices)), base_u));
+            nnz_u_cnt += kPopcntTable[mask_u];
+
+            __m256i t0_lo = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i])), zero), max255);
+            __m256i t1_lo = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i + kFtPairwiseOut])), zero), max255);
+            __m256i t0_hi = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i + 16])), zero), max255);
+            __m256i t1_hi = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i + kFtPairwiseOut + 16])), zero), max255);
+            __m256i prod_t_lo = _mm256_srli_epi16(_mm256_mullo_epi16(t0_lo, t1_lo), 9);
+            __m256i prod_t_hi = _mm256_srli_epi16(_mm256_mullo_epi16(t0_hi, t1_hi), 9);
+            __m256i pack_t = _mm256_permute4x64_epi64(_mm256_packus_epi16(prod_t_lo, prod_t_hi), 0b11011000);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&ft_out[i + kFtPairwiseOut]), pack_t);
+
+            const uint32_t mask_t = static_cast<uint32_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(pack_t, zero)))) & 0xFFU;
+            const __m128i base_t = _mm_set1_epi16(static_cast<int16_t>((i + kFtPairwiseOut) >> 2));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(&nnz_t[nnz_t_cnt]),
+                             _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(kNnzTable[mask_t].indices)), base_t));
+            nnz_t_cnt += kPopcntTable[mask_t];
         }
 #else
         for (size_t i = 0; i < kFtPairwiseOut; ++i) {
@@ -1029,27 +1079,22 @@ public:
         // 3. fc_0 (1024 -> 16): 稀疏非零块 AVX2 矩阵乘法（数学与全量乘法 100% 等价）
         alignas(64) std::array<int32_t, kFc0OutDims> fc0_raw{};
 #if defined(__AVX2__)
-        uint16_t nnz_indices[kFc0InDims / 4];
-        size_t nnz_count = 0;
-        const __m256i* ft_out_256 = reinterpret_cast<const __m256i*>(ft_out.data());
-        for (size_t b = 0; b < kFc0InDims / 32; ++b) {
-            const __m256i v = _mm256_load_si256(&ft_out_256[b]);
-            const __m256i is_zero = _mm256_cmpeq_epi32(v, zero);
-            uint32_t mask = static_cast<uint32_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(is_zero))) & 0xFFU;
-            while (mask) {
-                const uint32_t bit = static_cast<uint32_t>(std::countr_zero(mask));
-                nnz_indices[nnz_count++] = static_cast<uint16_t>(b * 8U + bit);
-                mask &= (mask - 1U);
-            }
-        }
-
         const __m256i ones = _mm256_set1_epi16(1);
         __m256i acc0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&ls.fc0_biases[0]));
         __m256i acc1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&ls.fc0_biases[8]));
         const uint32_t* ft_out_32 = reinterpret_cast<const uint32_t*>(ft_out.data());
 
-        for (size_t k = 0; k < nnz_count; ++k) {
-            const uint16_t c = nnz_indices[k];
+        for (size_t k = 0; k < nnz_u_cnt; ++k) {
+            const uint16_t c = nnz_u[k];
+            const __m256i in_vec = _mm256_set1_epi32(static_cast<int32_t>(ft_out_32[c]));
+            const int8_t* w_ptr = &ls.fc0_weights_t[static_cast<size_t>(c) * 64U];
+            const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(w_ptr));
+            const __m256i w1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(w_ptr + 32));
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(in_vec, w0), ones));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(in_vec, w1), ones));
+        }
+        for (size_t k = 0; k < nnz_t_cnt; ++k) {
+            const uint16_t c = nnz_t[k];
             const __m256i in_vec = _mm256_set1_epi32(static_cast<int32_t>(ft_out_32[c]));
             const int8_t* w_ptr = &ls.fc0_weights_t[static_cast<size_t>(c) * 64U];
             const __m256i w0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(w_ptr));
@@ -1076,11 +1121,76 @@ public:
         // 提取 l1_skip = fc0_out[14] - fc0_out[15] (尺度为 128)
         const int32_t l1_skip = fc0_raw[14] - fc0_raw[15];
 
+#if defined(__AVX2__)
+        const __m256i max127 = _mm256_set1_epi16(127);
+
+        // 双激活拼接 l1x_: [ (fc0_out^2) >> 7, fc0_out ] 得到 32 维 uint8 向量 fc0_act_vec
+        const __m256i fc0_16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(acc0, acc1), 0b11011000);
+        const __m256i fc0_clip = _mm256_min_epi16(_mm256_max_epi16(fc0_16, zero), max127);
+        const __m256i fc0_sqr = _mm256_srli_epi16(_mm256_mullo_epi16(fc0_clip, fc0_clip), 7);
+        const __m256i fc0_act_vec = _mm256_permute4x64_epi64(_mm256_packus_epi16(fc0_sqr, fc0_clip), 0b11011000);
+
+        // 4. fc_1 (32 -> 32): 每轮并行计算 4 个输出通道，数学与标量 100% 逐比特等价
+        alignas(64) std::array<int32_t, kFc1OutDims> fc1_raw{};
+        for (size_t o = 0; o < kFc1OutDims; o += 4) {
+            const int8_t* w_ptr = &ls.fc1_weights[o * kFc1InDims];
+            const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_ptr));
+            const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_ptr + 32));
+            const __m256i w2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_ptr + 64));
+            const __m256i w3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_ptr + 96));
+
+            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(fc0_act_vec, w0), ones);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(fc0_act_vec, w1), ones);
+            const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(fc0_act_vec, w2), ones);
+            const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(fc0_act_vec, w3), ones);
+
+            const __m256i h01 = _mm256_hadd_epi32(p0, p1);
+            const __m256i h23 = _mm256_hadd_epi32(p2, p3);
+            const __m256i h0123 = _mm256_hadd_epi32(h01, h23);
+
+            __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(h0123), _mm256_extracti128_si256(h0123, 1));
+            sum4 = _mm_add_epi32(sum4, _mm_loadu_si128(reinterpret_cast<const __m128i*>(&ls.fc1_biases[o])));
+            sum4 = _mm_srai_epi32(sum4, kFc1WeightShift);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(&fc1_raw[o]), sum4);
+        }
+
+        // fc_1 双激活 -> fc2_in[32..63] (SqrCReLU) 与 fc2_in[64..95] (CReLU)
+        const __m256i f1_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&fc1_raw[0]));
+        const __m256i f1_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&fc1_raw[8]));
+        const __m256i f1_2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&fc1_raw[16]));
+        const __m256i f1_3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&fc1_raw[24]));
+
+        const __m256i f1_16_lo = _mm256_permute4x64_epi64(_mm256_packs_epi32(f1_0, f1_1), 0b11011000);
+        const __m256i f1_16_hi = _mm256_permute4x64_epi64(_mm256_packs_epi32(f1_2, f1_3), 0b11011000);
+
+        const __m256i f1_clip_lo = _mm256_min_epi16(_mm256_max_epi16(f1_16_lo, zero), max127);
+        const __m256i f1_clip_hi = _mm256_min_epi16(_mm256_max_epi16(f1_16_hi, zero), max127);
+
+        const __m256i f1_sqr_lo = _mm256_srli_epi16(_mm256_mullo_epi16(f1_clip_lo, f1_clip_lo), 7);
+        const __m256i f1_sqr_hi = _mm256_srli_epi16(_mm256_mullo_epi16(f1_clip_hi, f1_clip_hi), 7);
+
+        const __m256i fc1_sqr_vec = _mm256_permute4x64_epi64(_mm256_packus_epi16(f1_sqr_lo, f1_sqr_hi), 0b11011000);
+        const __m256i fc1_clip_vec = _mm256_permute4x64_epi64(_mm256_packus_epi16(f1_clip_lo, f1_clip_hi), 0b11011000);
+
+        // 5. fc_2 (96 -> 1): 三段 32 字节 AVX2 点积求和
+        const __m256i fw0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ls.fc2_weights[0]));
+        const __m256i fw1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ls.fc2_weights[32]));
+        const __m256i fw2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&ls.fc2_weights[64]));
+
+        __m256i fc2_acc = _mm256_madd_epi16(_mm256_maddubs_epi16(fc0_act_vec, fw0), ones);
+        fc2_acc = _mm256_add_epi32(fc2_acc, _mm256_madd_epi16(_mm256_maddubs_epi16(fc1_sqr_vec, fw1), ones));
+        fc2_acc = _mm256_add_epi32(fc2_acc, _mm256_madd_epi16(_mm256_maddubs_epi16(fc1_clip_vec, fw2), ones));
+
+        __m128i fc2_128 = _mm_add_epi32(_mm256_castsi256_si128(fc2_acc), _mm256_extracti128_si256(fc2_acc, 1));
+        fc2_128 = _mm_hadd_epi32(fc2_128, fc2_128);
+        fc2_128 = _mm_hadd_epi32(fc2_128, fc2_128);
+        const int32_t fc2_sum = ls.fc2_bias + _mm_cvtsi128_si32(fc2_128);
+#else
         // 双激活拼接 l1x_: [ (fc0_out^2) >> 7, fc0_out ] 得到 32 维输入 fc0_act
         alignas(64) std::array<uint8_t, kFc1InDims> fc0_act{};
         for (size_t i = 0; i < kFc0OutDims; ++i) {
             const int32_t clipped = std::clamp<int32_t>(fc0_raw[i], 0, 127);
-            fc0_act[i]               = static_cast<uint8_t>((clipped * clipped) >> 7); // SqrCReLU
+            fc0_act[i] = static_cast<uint8_t>((clipped * clipped) >> 7); // SqrCReLU
             fc0_act[i + kFc0OutDims] = static_cast<uint8_t>(clipped);                  // CReLU
         }
 
@@ -1096,22 +1206,22 @@ public:
         }
 
         // 严格对标 layer_stacks.py: l3_input = torch.cat([l1x_, l2x_], dim=1)
-        // 前 32 维 (0..31) 为 fc0_act (l1x_)，后 64 维 (32..95) 为 fc1_act (l2x_ = [(fc1_out^2) >> 7, fc1_out])
         alignas(64) std::array<uint8_t, kFc2InDims> fc2_in{};
         for (size_t i = 0; i < kFc1InDims; ++i) {
-            fc2_in[i] = fc0_act[i]; // 0..31: fc0 双激活 (l1x_)
+            fc2_in[i] = fc0_act[i];
         }
         for (size_t i = 0; i < kFc1OutDims; ++i) {
             const int32_t clipped = std::clamp<int32_t>(fc1_raw[i], 0, 127);
-            fc2_in[32 + i]               = static_cast<uint8_t>((clipped * clipped) >> 7); // 32..63: fc1 SqrCReLU
-            fc2_in[32 + kFc1OutDims + i] = static_cast<uint8_t>(clipped);                  // 64..95: fc1 CReLU
+            fc2_in[32 + i] = static_cast<uint8_t>((clipped * clipped) >> 7);
+            fc2_in[32 + kFc1OutDims + i] = static_cast<uint8_t>(clipped);
         }
 
-        // 5. fc_2 (96 -> 1): int8_t 权重 + int32_t 偏置 (fc2_sum 量化尺度为 128 * 128 = 16384)
+        // 5. fc_2 (96 -> 1): int8_t 权重 + int32_t 偏置
         int32_t fc2_sum = ls.fc2_bias;
         for (size_t i = 0; i < kFc2InDims; ++i) {
             fc2_sum += static_cast<int32_t>(fc2_in[i]) * static_cast<int32_t>(ls.fc2_weights[i]);
         }
+#endif
 
         // 合成对齐尺度 (16384): combined = fc2_sum + (l1_skip << 7)
         // 最终 centipawn 评分: cp = static_cast<int>((static_cast<int64_t>(combined) * 600) / 16384)
@@ -1124,14 +1234,7 @@ public:
             cp = (cp * scale) / 64;
         }
 
-        // 2. 50 回合渐近衰减 (Rule 50 Proximity Scaling)
-        // 超过 60 半回合无兑子/推兵时，将优势平滑压缩向 0，防止死线边缘做自大幻觉晃荡
-        const int hmc = pos.halfmove_clock();
-        if (hmc >= 60 && std::abs(cp) < 30000) {
-            const int r50_factor = std::clamp(100 - hmc, 0, 40);
-            cp = (cp * r50_factor) / 40;
-        }
-
+        // 50 步连续平滑衰减已移至 search.hpp 中提取 raw_eval 之后执行，避免污染 TT 静态评估缓存
         return cp;
     }
 
@@ -1160,8 +1263,9 @@ private:
         }
     }
 
-    // 零拷贝单趟向量化融合核：直接从 src 读取基准，一步完成 sub(removed) 与 add(added) 并直接写入 dst
-    void apply_delta_perspective(
+    public:
+        // 零拷贝单趟向量化融合核：直接从 src 读取基准，一步完成 sub(removed) 与 add(added) 并直接写入 dst
+        void apply_delta_perspective(
         Color perspective,
         Square ksq,
         int bucket,
@@ -1177,14 +1281,23 @@ private:
             const int8_t* w_add0 = &params_->ft_weights[static_cast<size_t>(feat_add0) * kFtHalfDims];
 
 #if defined(__AVX2__)
-            for (size_t i = 0; i < kFtHalfDims; i += 16) {
-                __m256i s = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
-                __m128i wr8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem0[i]));
-                __m256i wr16 = _mm256_cvtepi8_epi16(wr8);
-                __m128i wa8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_add0[i]));
-                __m256i wa16 = _mm256_cvtepi8_epi16(wa8);
-                __m256i res = _mm256_add_epi16(_mm256_sub_epi16(s, wr16), wa16);
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]), res);
+            for (size_t i = 0; i < kFtHalfDims; i += 64) {
+                __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
+                __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
+                __m256i s2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 32]));
+                __m256i s3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 48]));
+                __m256i wr0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem0[i])));
+                __m256i wr1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem0[i + 16])));
+                __m256i wr2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem0[i + 32])));
+                __m256i wr3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem0[i + 48])));
+                __m256i wa0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_add0[i])));
+                __m256i wa1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_add0[i + 16])));
+                __m256i wa2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_add0[i + 32])));
+                __m256i wa3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_add0[i + 48])));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),      _mm256_add_epi16(_mm256_sub_epi16(s0, wr0), wa0));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]), _mm256_add_epi16(_mm256_sub_epi16(s1, wr1), wa1));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 32]), _mm256_add_epi16(_mm256_sub_epi16(s2, wr2), wa2));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 48]), _mm256_add_epi16(_mm256_sub_epi16(s3, wr3), wa3));
             }
 #else
             for (size_t i = 0; i < kFtHalfDims; ++i) {
@@ -1194,21 +1307,78 @@ private:
             return;
         }
 
-        // 通用多特征兜底（王车易位与吃过路兵）
+        // 覆盖全部常规吃子、升变吃子与吃过路兵（2 删 1 增）：单趟 AVX2 融合流水线
+        if (df.num_removed == 2 && df.num_added == 1) {
+            const int feat_rem0 = k32h3_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq);
+            const int8_t* w_rem0 = &params_->ft_weights[static_cast<size_t>(feat_rem0) * kFtHalfDims];
+            const int feat_rem1 = k32h3_index(perspective, ksq, bucket, df.removed[1].piece, df.removed[1].sq);
+            const int8_t* w_rem1 = &params_->ft_weights[static_cast<size_t>(feat_rem1) * kFtHalfDims];
+            const int feat_add0 = k32h3_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq);
+            const int8_t* w_add0 = &params_->ft_weights[static_cast<size_t>(feat_add0) * kFtHalfDims];
+
+#if defined(__AVX2__)
+            for (size_t i = 0; i < kFtHalfDims; i += 64) {
+                __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
+                __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
+                __m256i s2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 32]));
+                __m256i s3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 48]));
+                __m256i r00 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem0[i])));
+                __m256i r01 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem0[i + 16])));
+                __m256i r02 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem0[i + 32])));
+                __m256i r03 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem0[i + 48])));
+                __m256i r10 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem1[i])));
+                __m256i r11 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem1[i + 16])));
+                __m256i r12 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem1[i + 32])));
+                __m256i r13 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_rem1[i + 48])));
+                __m256i a00 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_add0[i])));
+                __m256i a01 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_add0[i + 16])));
+                __m256i a02 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_add0[i + 32])));
+                __m256i a03 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_add0[i + 48])));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),      _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s0, r00), r10), a00));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s1, r01), r11), a01));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 32]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s2, r02), r12), a02));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 48]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s3, r03), r13), a03));
+            }
+#else
+            for (size_t i = 0; i < kFtHalfDims; ++i) {
+                dst[i] = static_cast<int16_t>(
+                    src[i] - static_cast<int16_t>(w_rem0[i]) - static_cast<int16_t>(w_rem1[i]) + static_cast<int16_t>(w_add0[i]));
+            }
+#endif
+            return;
+        }
+
+        // 通用多特征兜底（王车易位等 2 删 2 增）：AVX2 向量化
         dst = src;
         for (size_t r = 0; r < df.num_removed; ++r) {
             const int feat_idx = k32h3_index(perspective, ksq, bucket, df.removed[r].piece, df.removed[r].sq);
             const int8_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+#if defined(__AVX2__)
+            for (size_t i = 0; i < kFtHalfDims; i += 16) {
+                __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&dst[i]));
+                __m256i w16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_row[i])));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst[i]), _mm256_sub_epi16(d, w16));
+            }
+#else
             for (size_t i = 0; i < kFtHalfDims; ++i) {
                 dst[i] = static_cast<int16_t>(dst[i] - static_cast<int16_t>(w_row[i]));
             }
+#endif
         }
         for (size_t a = 0; a < df.num_added; ++a) {
             const int feat_idx = k32h3_index(perspective, ksq, bucket, df.added[a].piece, df.added[a].sq);
             const int8_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+#if defined(__AVX2__)
+            for (size_t i = 0; i < kFtHalfDims; i += 16) {
+                __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&dst[i]));
+                __m256i w16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_row[i])));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst[i]), _mm256_add_epi16(d, w16));
+            }
+#else
             for (size_t i = 0; i < kFtHalfDims; ++i) {
                 dst[i] = static_cast<int16_t>(dst[i] + static_cast<int16_t>(w_row[i]));
             }
+#endif
         }
     }
 
