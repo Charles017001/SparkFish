@@ -1,9 +1,7 @@
-# SparkFish 4.0 Manual
-
 
 <div align="center">
   <img src="./Logo.jpg" alt="SparkChess Logo" width="160" style="border-radius: 20%;">
-  <h1>SparkFish 4.0</h1>
+  <h1>SparkFish </h1>
   <p>A lite chess engine with NNUE</p>
   <p>Supported:Android OEX /Windows</p>
   <div align="center">
@@ -11,19 +9,29 @@
 SparkFish is a powerful C++ Chess engine built from scratch, using Alpha-Beta search and K32H3 NNUE to perform accurate attck and defence.Born to be one of the most strongest engines.
 Also have 3 Style to choose:Aggressive,Normal,Solid.Change it,and Challenge all kinds of opponents.
 
+<p align="center">
+  <a href="https://sparkfish.ai.studio">
+    <img src="./website-btn.svg" alt="Visit SparkFish Website" height="42">
+  </a>
+  &nbsp;
+  <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine/releases/latest">
+    <img src="./download-btn.svg" alt="Download Latest Release" height="42">
+  </a>
+  &nbsp;
+  <a href="https://lichess.org/@/SparkchessEngine">
+    <img src="./lichess-btn.svg" alt="Play on Lichess" height="42">
+  </a>
+</p>
+
+
 <div align="center">
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/Lester-chess/SparkFish-NNUE-Chess-Engine?style=flat-square&color=brightgreen" alt="License"></a>
     <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine/releases/latest"><img src="https://img.shields.io/github/v/release/Lester-chess/SparkFish-NNUE-Chess-Engine?style=flat-square&color=007ec6&label=OFFICIAL%20RELEASE" alt="Latest Release"></a>
-    <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine/commits/main"><img src="https://img.shields.io/github/commits-since/Lester-chess/SparkFish-NNUE-Chess-Engine/latest?style=flat-square&color=007ec6" alt="Commits Since"></a>
-    <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine"><img src="https://img.shields.io/github/repo-size/Lester-chess/SparkFish-NNUE-Chess-Engine?style=flat-square&color=blue&label=REPO%20SIZE" alt="Repo Size"></a>
   </p>
   <p>
     <a href="https://en.wikipedia.org/wiki/C%2B%2B20"><img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square&logo=c%2B%2B&logoColor=white" alt="C++20"></a>
     <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine"><img src="https://img.shields.io/badge/NNUE-K32H3-orange?style=flat-square" alt="NNUE"></a>
-    <a href="https://en.wikipedia.org/wiki/Universal_Chess_Interface"><img src="https://img.shields.io/badge/PROTOCOL-UCI-blueviolet?style=flat-square" alt="UCI Protocol"></a>
-    <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine/releases"><img src="https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Platform - Windows"></a>
-    <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine/releases"><img src="https://img.shields.io/badge/platform-Android-34A853?style=flat-square&logo=android&logoColor=white" alt="Platform - Android"></a>
   </p>
   <p>
     <img src="https://img.shields.io/badge/dynamic/json?style=flat-square&color=0080ff&label=Lichess%20Classical&logo=lichess&query=%24.perfs.classical.rating&url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FSparkchessengine" alt="Lichess Classical">
@@ -59,7 +67,6 @@ Also have 3 Style to choose:Aggressive,Normal,Solid.Change it,and Challenge all 
 | 7 | [SparkFish 1.0.0](https://github.com/Lester-chess/SparkFish/releases/tag/v1.0) | 2450 | 2350 | 0 | 0 | 0 | 0 | 0 | 0 |
 ---
 
-<img src="./Update.jpg" alt="1.0-4.0 update" width="720" style="border-radius: 80%;">
 
 </div>
 </div>
@@ -123,7 +130,7 @@ SparkChess conforms to the standard UCI protocol. Launch the executable from a t
 ### 2.1 Interactive Terminal Mode
 Start the engine directly:
 ```bash
-./sparkchess
+./SparkFish
 ```
 
 Common UCI commands:
