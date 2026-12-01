@@ -2,8 +2,8 @@
 <div align="center">
   <img src="./Logo.jpg" alt="SparkChess Logo" width="160" style="border-radius: 20%;">
   <h1>SparkFish </h1>
-  <p>A lite chess engine with NNUE</p>
-  <p>Supported:Android OEX /Windows</p>
+  <p>A strong C++20 UCI chess engine</p>
+  <p>Supported:Android/Windows/MacOS/Linux</p>
   <div align="center">
 
 SparkFish is a powerful C++ Chess engine built from scratch, using Alpha-Beta search and K32H3 NNUE to perform accurate attck and defence.Born to be one of the most strongest engines.
@@ -29,16 +29,7 @@ Also have 3 Style to choose:Aggressive,Normal,Solid.Change it,and Challenge all 
     <a href="LICENSE"><img src="https://img.shields.io/github/license/Lester-chess/SparkFish-NNUE-Chess-Engine?style=flat-square&color=brightgreen" alt="License"></a>
     <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine/releases/latest"><img src="https://img.shields.io/github/v/release/Lester-chess/SparkFish-NNUE-Chess-Engine?style=flat-square&color=007ec6&label=OFFICIAL%20RELEASE" alt="Latest Release"></a>
   </p>
-  <p>
-    <a href="https://en.wikipedia.org/wiki/C%2B%2B20"><img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square&logo=c%2B%2B&logoColor=white" alt="C++20"></a>
-    <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine"><img src="https://img.shields.io/badge/NNUE-K32H3-orange?style=flat-square" alt="NNUE"></a>
-  </p>
-  <p>
-    <img src="https://img.shields.io/badge/dynamic/json?style=flat-square&color=0080ff&label=Lichess%20Classical&logo=lichess&query=%24.perfs.classical.rating&url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FSparkchessengine" alt="Lichess Classical">
-    <img src="https://img.shields.io/badge/dynamic/json?style=flat-square&color=0080ff&label=Lichess%20Rapid&logo=lichess&query=%24.perfs.rapid.rating&url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FSparkchessengine" alt="Lichess Rapid">
-    <img src="https://img.shields.io/badge/dynamic/json?style=flat-square&color=0080ff&label=Lichess%20Blitz&logo=lichess&query=%24.perfs.blitz.rating&url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FSparkchessengine" alt="Lichess Blitz">
-    <img src="https://img.shields.io/badge/dynamic/json?style=flat-square&color=0080ff&label=Lichess%20Bullet&logo=lichess&query=%24.perfs.bullet.rating&url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FSparkchessengine" alt="Lichess Bullet">
-  </p>
+  
   <p>
 
 <!-- AVX2 指令集加速 -->
@@ -52,9 +43,9 @@ Also have 3 Style to choose:Aggressive,Normal,Solid.Change it,and Challenge all 
 
 
 
-◀️Time control:[Lichess Blitz/rapid/bullet](https://lichess.org/@/SparkchessEngine)
+Time control:[Lichess Blitz/rapid/bullet](https://lichess.org/@/SparkchessEngine)
 
-✨CCRL [blitz benchmark](https://www.computerchess.org/).
+CCRL [blitz benchmark](https://www.computerchess.org/).
 
 | Rank | Name | CCRL(Estimated) | Elo(Lichess) | + | - | games | score | oppo. | draws |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
