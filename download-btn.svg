@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="218" height="46" viewBox="0 0 218 46" fill="none">
+  <defs>
+    <linearGradient id="dl-border" x1="0" y1="0" x2="218" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9" />
+      <stop offset="50%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+  </defs>
+
+  <rect x="1.5" y="1.5" width="215" height="43" rx="12" fill="#FFFFFF" stroke="url(#dl-border)" stroke-width="2" />
+
+  
+  <g transform="translate(18, 13)" stroke="#2563EB" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M10 3v10" />
+    <path d="M6.5 9.5L10 13l3.5-3.5" />
+    <path d="M3.5 15.5v1a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5v-1" />
+  </g>
+
+  <text x="48" y="28" fill="#1F2937" font-family="-apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="600" letter-spacing="0.2">
+    Download Latest
+  </text>
+
+  <path d="M188 23h10m-4-4l4 4-4 4" stroke="#6366F1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+</svg>
