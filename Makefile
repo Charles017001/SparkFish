@@ -12,13 +12,12 @@ endif
 all: avx2
 
 avx2:
-	$(CXX) $(CXXFLAGS) -mavx2 -mbmi2 -mpopcnt main.cpp -o sparkfish-4.0-linux-avx2 $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -mavx2 -mbmi2 -mpopcnt src/main.cpp -o sparkfish-4.0-linux-avx2 $(LDFLAGS)
 
 avx512:
-	$(CXX) $(CXXFLAGS) -mavx512f -mavx512bw -mavx512vl -mavx512dq -mbmi2 -mpopcnt main.cpp -o sparkfish-4.0-linux-avx512 $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -mavx512f -mavx512bw -mavx512vl -mavx512dq -mbmi2 -mpopcnt src/main.cpp -o sparkfish-4.0-linux-avx512 $(LDFLAGS)
 
 native:
-	$(CXX) $(CXXFLAGS) -march=native main.cpp -o sparkfish-4.0-linux-native $(LDFLAGS)
-
+	$(CXX) $(CXXFLAGS) -march=native src/main.cpp -o sparkfish-4.0-linux-native $(LDFLAGS)
 clean:
 	rm -f sparkfish-4.0-linux-*
