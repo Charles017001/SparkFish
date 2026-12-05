@@ -1,6 +1,6 @@
 
 <div align="center">
-  <img src="./Logo.jpg" alt="SparkChess Logo" width="160" style="border-radius: 20%;">
+  <img src="./assets/Logo.jpg" alt="SparkChess Logo" width="160" style="border-radius: 20%;">
   <h1>SparkFish </h1>
   <p>A strong C++20 UCI chess engine</p>
   <p>Supported:Android/Windows/MacOS/Linux</p>
@@ -11,15 +11,15 @@ Also have 3 Style to choose:Aggressive,Normal,Solid.Change it,and Challenge all 
 
 <p align="center">
   <a href="https://sparkfish.ai.studio">
-    <img src="./website-btn.svg" alt="Visit SparkFish Website" height="42">
+    <img src="./assets/website-btn.svg" alt="Visit SparkFish Website" height="42">
   </a>
   &nbsp;
   <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine/releases/latest">
-    <img src="./download-btn.svg" alt="Download Latest Release" height="42">
+    <img src="./assets/download-btn.svg" alt="Download Latest Release" height="42">
   </a>
   &nbsp;
   <a href="https://lichess.org/@/SparkchessEngine">
-    <img src="./lichess-btn.svg" alt="Play on Lichess" height="42">
+    <img src="./assets/lichess-btn.svg" alt="Play on Lichess" height="42">
   </a>
 </p>
 
