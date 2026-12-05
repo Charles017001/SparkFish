@@ -26,7 +26,7 @@ Also have 3 Style to choose:Aggressive,Normal,Solid.Change it,and Challenge all 
 
 <div align="center">
   <p>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/Lester-chess/SparkFish-NNUE-Chess-Engine?style=flat-square&color=brightgreen" alt="License"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPLv3-brightgreen?style=flat-square" alt="License"></a>
     <a href="https://github.com/Lester-chess/SparkFish-NNUE-Chess-Engine/releases/latest"><img src="https://img.shields.io/github/v/release/Lester-chess/SparkFish-NNUE-Chess-Engine?style=flat-square&color=007ec6&label=OFFICIAL%20RELEASE" alt="Latest Release"></a>
   </p>
   
