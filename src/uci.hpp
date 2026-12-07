@@ -4,7 +4,7 @@
  *        Dynamic Time Management, Polyglot (.bin) Opening Book Loader & Binary Search,
  *        Multi-Threaded Lazy SMP, MultiPV Root Exclusion, WDL Sigmoid Model & NUMA Policy.
  * @standard C++20 (-std=c++20 / /std:c++20)
- * @license MIT (100% Original Architecture designed for K32H3 NNUE)
+ * @license GNU Affero General Public License v3.0 (AGPL-3.0)
  */
 
 #pragma once
@@ -18,13 +18,17 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <condition_variable>
 #include <mutex>
+#include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -35,9 +39,14 @@
 #endif
 #include <windows.h>
 #include <process.h>
-#elif defined(__linux__)
+#else
 #include <pthread.h>
+#include <unistd.h>
+#if defined(__linux__)
 #include <sched.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 namespace valkyrie::uci {
@@ -106,7 +115,72 @@ namespace valkyrie::uci {
         HANDLE handle_ = nullptr;
     };
 #else
-    using LargeStackThread = std::thread;
+    // POSIX（Linux / macOS / Android）显式分配 8MB 线程栈，避免 macOS (512KB) / Android (1MB) 深搜栈溢出
+    class LargeStackThread {
+    public:
+        LargeStackThread() noexcept = default;
+
+        template <typename Fn>
+        explicit LargeStackThread(Fn&& fn) {
+            using Func = std::decay_t<Fn>;
+            auto* f = new Func(std::forward<Fn>(fn));
+            pthread_attr_t attr{};
+            pthread_attr_init(&attr);
+            constexpr size_t kStackSize = 8U * 1024U * 1024U;
+            (void)pthread_attr_setstacksize(&attr, kStackSize);
+            const int rc = pthread_create(
+                &thread_,
+                &attr,
+                [](void* arg) -> void* {
+                    std::unique_ptr<Func> ptr(static_cast<Func*>(arg));
+                    (*ptr)();
+                    return nullptr;
+                },
+                f
+            );
+            pthread_attr_destroy(&attr);
+            if (rc != 0) {
+                delete f;
+                throw std::runtime_error("Failed to create 8MB-stack POSIX worker thread");
+            }
+            active_ = true;
+        }
+
+        ~LargeStackThread() {
+            if (joinable()) std::terminate();
+        }
+
+        LargeStackThread(const LargeStackThread&) = delete;
+        LargeStackThread& operator=(const LargeStackThread&) = delete;
+
+        LargeStackThread(LargeStackThread&& other) noexcept
+            : thread_(other.thread_), active_(other.active_) {
+            other.active_ = false;
+        }
+
+        LargeStackThread& operator=(LargeStackThread&& other) noexcept {
+            if (this != &other) {
+                if (joinable()) std::terminate();
+                thread_ = other.thread_;
+                active_ = other.active_;
+                other.active_ = false;
+            }
+            return *this;
+        }
+
+        [[nodiscard]] bool joinable() const noexcept { return active_; }
+
+        void join() {
+            if (active_) {
+                (void)pthread_join(thread_, nullptr);
+                active_ = false;
+            }
+        }
+
+    private:
+        pthread_t thread_{};
+        bool      active_ = false;
+    };
 #endif
 
 // 16-bit 大端序字节翻转（用于解析 Polyglot .bin 开局库）
@@ -127,40 +201,235 @@ namespace valkyrie::uci {
 
 namespace polyglot {
 
-// Polyglot 标准 781 项 64-bit 随机数表生成器与常量表
+// Polyglot 官方标准 781 项 64-bit Zobrist 随机数常量表 (Fabien Letouzey / Polyglot 规范)
 // 布局:
 //   [  0 .. 767] : 12 种棋子 (bp=0, wp=1, bn=2, wn=3, bb=4, wb=5, br=6, wr=7, bq=8, wq=9, bk=10, wk=11) x 64 格
 //   [768 .. 771] : 易位权 (WK=768, WQ=769, BK=770, BQ=771)
 //   [772 .. 779] : 过路兵目标列 (file a..h，仅当走子方确实有相邻兵可吃过路兵时异或)
 //   [780]        : 白方走子标志 (White to move)
-struct PolyglotKeyTable {
-    std::array<uint64_t, 781> keys{};
+inline constexpr std::array<uint64_t, 781> kPolyglotRandom = {
+    0x9D39247E33776D41ULL, 0x2AF7398005AAA5C7ULL, 0x44DB015024623547ULL, 0x9C15F73E62A76AE2ULL,
+    0x75834465489C0C89ULL, 0x3290AC3A203001BFULL, 0x0FBBAD1F61042279ULL, 0xE83A908FF2FB60CAULL,
+    0x0D7E765D58755C10ULL, 0x1A083822CEAFE02DULL, 0x9605D5F0E25EC3B0ULL, 0xD021FF5CD13A2ED5ULL,
+    0x40BDF15D4A672E32ULL, 0x011355146FD56395ULL, 0x5DB4832046F3D9E5ULL, 0x239F8B2D7FF719CCULL,
+    0x05D1A1AE85B49AA1ULL, 0x679F848F6E8FC971ULL, 0x7449BBFF801FED0BULL, 0x7D11CDB1C3B7ADF0ULL,
+    0x82C7709E781EB7CCULL, 0xF3218F1C9510786CULL, 0x331478F3AF51BBE6ULL, 0x4BB38DE5E7219443ULL,
+    0xAA649C6EBCFD50FCULL, 0x8DBD98A352AFD40BULL, 0x87D2074B81D79217ULL, 0x19F3C751D3E92AE1ULL,
+    0xB4AB30F062B19ABFULL, 0x7B0500AC42047AC4ULL, 0xC9452CA81A09D85DULL, 0x24AA6C514DA27500ULL,
+    0x4C9F34427501B447ULL, 0x14A68FD73C910841ULL, 0xA71B9B83461CBD93ULL, 0x03488B95B0F1850FULL,
+    0x637B2B34FF93C040ULL, 0x09D1BC9A3DD90A94ULL, 0x3575668334A1DD3BULL, 0x735E2B97A4C45A23ULL,
+    0x18727070F1BD400BULL, 0x1FCBACD259BF02E7ULL, 0xD310A7C2CE9B6555ULL, 0xBF983FE0FE5D8244ULL,
+    0x9F74D14F7454A824ULL, 0x51EBDC4AB9BA3035ULL, 0x5C82C505DB9AB0FAULL, 0xFCF7FE8A3430B241ULL,
+    0x3253A729B9BA3DDEULL, 0x8C74C368081B3075ULL, 0xB9BC6C87167C33E7ULL, 0x7EF48F2B83024E20ULL,
+    0x11D505D4C351BD7FULL, 0x6568FCA92C76A243ULL, 0x4DE0B0F40F32A7B8ULL, 0x96D693460CC37E5DULL,
+    0x42E240CB63689F2FULL, 0x6D2BDCDAE2919661ULL, 0x42880B0236E4D951ULL, 0x5F0F4A5898171BB6ULL,
+    0x39F890F579F92F88ULL, 0x93C5B5F47356388BULL, 0x63DC359D8D231B78ULL, 0xEC16CA8AEA98AD76ULL,
+    0x5355F900C2A82DC7ULL, 0x07FB9F855A997142ULL, 0x5093417AA8A7ED5EULL, 0x7BCBC38DA25A7F3CULL,
+    0x19FC8A768CF4B6D4ULL, 0x637A7780DECFC0D9ULL, 0x8249A47AEE0E41F7ULL, 0x79AD695501E7D1E8ULL,
+    0x14ACBAF4777D5776ULL, 0xF145B6BECCDEA195ULL, 0xDABF2AC8201752FCULL, 0x24C3C94DF9C8D3F6ULL,
+    0xBB6E2924F03912EAULL, 0x0CE26C0B95C980D9ULL, 0xA49CD132BFBF7CC4ULL, 0xE99D662AF4243939ULL,
+    0x27E6AD7891165C3FULL, 0x8535F040B9744FF1ULL, 0x54B3F4FA5F40D873ULL, 0x72B12C32127FED2BULL,
+    0xEE954D3C7B411F47ULL, 0x9A85AC909A24EAA1ULL, 0x70AC4CD9F04F21F5ULL, 0xF9B89D3E99A075C2ULL,
+    0x87B3E2B2B5C907B1ULL, 0xA366E5B8C54F48B8ULL, 0xAE4A9346CC3F7CF2ULL, 0x1920C04D47267BBDULL,
+    0x87BF02C6B49E2AE9ULL, 0x092237AC237F3859ULL, 0xFF07F64EF8ED14D0ULL, 0x8DE8DCA9F03CC54EULL,
+    0x9C1633264DB49C89ULL, 0xB3F22C3D0B0B38EDULL, 0x390E5FB44D01144BULL, 0x5BFEA5B4712768E9ULL,
+    0x1E1032911FA78984ULL, 0x9A74ACB964E78CB3ULL, 0x4F80F7A035DAFB04ULL, 0x6304D09A0B3738C4ULL,
+    0x2171E64683023A08ULL, 0x5B9B63EB9CEFF80CULL, 0x506AACF489889342ULL, 0x1881AFC9A3A701D6ULL,
+    0x6503080440750644ULL, 0xDFD395339CDBF4A7ULL, 0xEF927DBCF00C20F2ULL, 0x7B32F7D1E03680ECULL,
+    0xB9FD7620E7316243ULL, 0x05A7E8A57DB91B77ULL, 0xB5889C6E15630A75ULL, 0x4A750A09CE9573F7ULL,
+    0xCF464CEC899A2F8AULL, 0xF538639CE705B824ULL, 0x3C79A0FF5580EF7FULL, 0xEDE6C87F8477609DULL,
+    0x799E81F05BC93F31ULL, 0x86536B8CF3428A8CULL, 0x97D7374C60087B73ULL, 0xA246637CFF328532ULL,
+    0x043FCAE60CC0EBA0ULL, 0x920E449535DD359EULL, 0x70EB093B15B290CCULL, 0x73A1921916591CBDULL,
+    0x56436C9FE1A1AA8DULL, 0xEFAC4B70633B8F81ULL, 0xBB215798D45DF7AFULL, 0x45F20042F24F1768ULL,
+    0x930F80F4E8EB7462ULL, 0xFF6712FFCFD75EA1ULL, 0xAE623FD67468AA70ULL, 0xDD2C5BC84BC8D8FCULL,
+    0x7EED120D54CF2DD9ULL, 0x22FE545401165F1CULL, 0xC91800E98FB99929ULL, 0x808BD68E6AC10365ULL,
+    0xDEC468145B7605F6ULL, 0x1BEDE3A3AEF53302ULL, 0x43539603D6C55602ULL, 0xAA969B5C691CCB7AULL,
+    0xA87832D392EFEE56ULL, 0x65942C7B3C7E11AEULL, 0xDED2D633CAD004F6ULL, 0x21F08570F420E565ULL,
+    0xB415938D7DA94E3CULL, 0x91B859E59ECB6350ULL, 0x10CFF333E0ED804AULL, 0x28AED140BE0BB7DDULL,
+    0xC5CC1D89724FA456ULL, 0x5648F680F11A2741ULL, 0x2D255069F0B7DAB3ULL, 0x9BC5A38EF729ABD4ULL,
+    0xEF2F054308F6A2BCULL, 0xAF2042F5CC5C2858ULL, 0x480412BAB7F5BE2AULL, 0xAEF3AF4A563DFE43ULL,
+    0x19AFE59AE451497FULL, 0x52593803DFF1E840ULL, 0xF4F076E65F2CE6F0ULL, 0x11379625747D5AF3ULL,
+    0xBCE5D2248682C115ULL, 0x9DA4243DE836994FULL, 0x066F70B33FE09017ULL, 0x4DC4DE189B671A1CULL,
+    0x51039AB7712457C3ULL, 0xC07A3F80C31FB4B4ULL, 0xB46EE9C5E64A6E7CULL, 0xB3819A42ABE61C87ULL,
+    0x21A007933A522A20ULL, 0x2DF16F761598AA4FULL, 0x763C4A1371B368FDULL, 0xF793C46702E086A0ULL,
+    0xD7288E012AEB8D31ULL, 0xDE336A2A4BC1C44BULL, 0x0BF692B38D079F23ULL, 0x2C604A7A177326B3ULL,
+    0x4850E73E03EB6064ULL, 0xCFC447F1E53C8E1BULL, 0xB05CA3F564268D99ULL, 0x9AE182C8BC9474E8ULL,
+    0xA4FC4BD4FC5558CAULL, 0xE755178D58FC4E76ULL, 0x69B97DB1A4C03DFEULL, 0xF9B5B7C4ACC67C96ULL,
+    0xFC6A82D64B8655FBULL, 0x9C684CB6C4D24417ULL, 0x8EC97D2917456ED0ULL, 0x6703DF9D2924E97EULL,
+    0xC547F57E42A7444EULL, 0x78E37644E7CAD29EULL, 0xFE9A44E9362F05FAULL, 0x08BD35CC38336615ULL,
+    0x9315E5EB3A129ACEULL, 0x94061B871E04DF75ULL, 0xDF1D9F9D784BA010ULL, 0x3BBA57B68871B59DULL,
+    0xD2B7ADEEDED1F73FULL, 0xF7A255D83BC373F8ULL, 0xD7F4F2448C0CEB81ULL, 0xD95BE88CD210FFA7ULL,
+    0x336F52F8FF4728E7ULL, 0xA74049DAC312AC71ULL, 0xA2F61BB6E437FDB5ULL, 0x4F2A5CB07F6A35B3ULL,
+    0x87D380BDA5BF7859ULL, 0x16B9F7E06C453A21ULL, 0x7BA2484C8A0FD54EULL, 0xF3A678CAD9A2E38CULL,
+    0x39B0BF7DDE437BA2ULL, 0xFCAF55C1BF8A4424ULL, 0x18FCF680573FA594ULL, 0x4C0563B89F495AC3ULL,
+    0x40E087931A00930DULL, 0x8CFFA9412EB642C1ULL, 0x68CA39053261169FULL, 0x7A1EE967D27579E2ULL,
+    0x9D1D60E5076F5B6FULL, 0x3810E399B6F65BA2ULL, 0x32095B6D4AB5F9B1ULL, 0x35CAB62109DD038AULL,
+    0xA90B24499FCFAFB1ULL, 0x77A225A07CC2C6BDULL, 0x513E5E634C70E331ULL, 0x4361C0CA3F692F12ULL,
+    0xD941ACA44B20A45BULL, 0x528F7C8602C5807BULL, 0x52AB92BEB9613989ULL, 0x9D1DFA2EFC557F73ULL,
+    0x722FF175F572C348ULL, 0x1D1260A51107FE97ULL, 0x7A249A57EC0C9BA2ULL, 0x04208FE9E8F7F2D6ULL,
+    0x5A110C6058B920A0ULL, 0x0CD9A497658A5698ULL, 0x56FD23C8F9715A4CULL, 0x284C847B9D887AAEULL,
+    0x04FEABFBBDB619CBULL, 0x742E1E651C60BA83ULL, 0x9A9632E65904AD3CULL, 0x881B82A13B51B9E2ULL,
+    0x506E6744CD974924ULL, 0xB0183DB56FFC6A79ULL, 0x0ED9B915C66ED37EULL, 0x5E11E86D5873D484ULL,
+    0xF678647E3519AC6EULL, 0x1B85D488D0F20CC5ULL, 0xDAB9FE6525D89021ULL, 0x0D151D86ADB73615ULL,
+    0xA865A54EDCC0F019ULL, 0x93C42566AEF98FFBULL, 0x99E7AFEABE000731ULL, 0x48CBFF086DDF285AULL,
+    0x7F9B6AF1EBF78BAFULL, 0x58627E1A149BBA21ULL, 0x2CD16E2ABD791E33ULL, 0xD363EFF5F0977996ULL,
+    0x0CE2A38C344A6EEDULL, 0x1A804AADB9CFA741ULL, 0x907F30421D78C5DEULL, 0x501F65EDB3034D07ULL,
+    0x37624AE5A48FA6E9ULL, 0x957BAF61700CFF4EULL, 0x3A6C27934E31188AULL, 0xD49503536ABCA345ULL,
+    0x088E049589C432E0ULL, 0xF943AEE7FEBF21B8ULL, 0x6C3B8E3E336139D3ULL, 0x364F6FFA464EE52EULL,
+    0xD60F6DCEDC314222ULL, 0x56963B0DCA418FC0ULL, 0x16F50EDF91E513AFULL, 0xEF1955914B609F93ULL,
+    0x565601C0364E3228ULL, 0xECB53939887E8175ULL, 0xBAC7A9A18531294BULL, 0xB344C470397BBA52ULL,
+    0x65D34954DAF3CEBDULL, 0xB4B81B3FA97511E2ULL, 0xB422061193D6F6A7ULL, 0x071582401C38434DULL,
+    0x7A13F18BBEDC4FF5ULL, 0xBC4097B116C524D2ULL, 0x59B97885E2F2EA28ULL, 0x99170A5DC3115544ULL,
+    0x6F423357E7C6A9F9ULL, 0x325928EE6E6F8794ULL, 0xD0E4366228B03343ULL, 0x565C31F7DE89EA27ULL,
+    0x30F5611484119414ULL, 0xD873DB391292ED4FULL, 0x7BD94E1D8E17DEBCULL, 0xC7D9F16864A76E94ULL,
+    0x947AE053EE56E63CULL, 0xC8C93882F9475F5FULL, 0x3A9BF55BA91F81CAULL, 0xD9A11FBB3D9808E4ULL,
+    0x0FD22063EDC29FCAULL, 0xB3F256D8ACA0B0B9ULL, 0xB03031A8B4516E84ULL, 0x35DD37D5871448AFULL,
+    0xE9F6082B05542E4EULL, 0xEBFAFA33D7254B59ULL, 0x9255ABB50D532280ULL, 0xB9AB4CE57F2D34F3ULL,
+    0x693501D628297551ULL, 0xC62C58F97DD949BFULL, 0xCD454F8F19C5126AULL, 0xBBE83F4ECC2BDECBULL,
+    0xDC842B7E2819E230ULL, 0xBA89142E007503B8ULL, 0xA3BC941D0A5061CBULL, 0xE9F6760E32CD8021ULL,
+    0x09C7E552BC76492FULL, 0x852F54934DA55CC9ULL, 0x8107FCCF064FCF56ULL, 0x098954D51FFF6580ULL,
+    0x23B70EDB1955C4BFULL, 0xC330DE426430F69DULL, 0x4715ED43E8A45C0AULL, 0xA8D7E4DAB780A08DULL,
+    0x0572B974F03CE0BBULL, 0xB57D2E985E1419C7ULL, 0xE8D9ECBE2CF3D73FULL, 0x2FE4B17170E59750ULL,
+    0x11317BA87905E790ULL, 0x7FBF21EC8A1F45ECULL, 0x1725CABFCB045B00ULL, 0x964E915CD5E2B207ULL,
+    0x3E2B8BCBF016D66DULL, 0xBE7444E39328A0ACULL, 0xF85B2B4FBCDE44B7ULL, 0x49353FEA39BA63B1ULL,
+    0x1DD01AAFCD53486AULL, 0x1FCA8A92FD719F85ULL, 0xFC7C95D827357AFAULL, 0x18A6A990C8B35EBDULL,
+    0xCCCB7005C6B9C28DULL, 0x3BDBB92C43B17F26ULL, 0xAA70B5B4F89695A2ULL, 0xE94C39A54A98307FULL,
+    0xB7A0B174CFF6F36EULL, 0xD4DBA84729AF48ADULL, 0x2E18BC1AD9704A68ULL, 0x2DE0966DAF2F8B1CULL,
+    0xB9C11D5B1E43A07EULL, 0x64972D68DEE33360ULL, 0x94628D38D0C20584ULL, 0xDBC0D2B6AB90A559ULL,
+    0xD2733C4335C6A72FULL, 0x7E75D99D94A70F4DULL, 0x6CED1983376FA72BULL, 0x97FCAACBF030BC24ULL,
+    0x7B77497B32503B12ULL, 0x8547EDDFB81CCB94ULL, 0x79999CDFF70902CBULL, 0xCFFE1939438E9B24ULL,
+    0x829626E3892D95D7ULL, 0x92FAE24291F2B3F1ULL, 0x63E22C147B9C3403ULL, 0xC678B6D860284A1CULL,
+    0x5873888850659AE7ULL, 0x0981DCD296A8736DULL, 0x9F65789A6509A440ULL, 0x9FF38FED72E9052FULL,
+    0xE479EE5B9930578CULL, 0xE7F28ECD2D49EECDULL, 0x56C074A581EA17FEULL, 0x5544F7D774B14AEFULL,
+    0x7B3F0195FC6F290FULL, 0x12153635B2C0CF57ULL, 0x7F5126DBBA5E0CA7ULL, 0x7A76956C3EAFB413ULL,
+    0x3D5774A11D31AB39ULL, 0x8A1B083821F40CB4ULL, 0x7B4A38E32537DF62ULL, 0x950113646D1D6E03ULL,
+    0x4DA8979A0041E8A9ULL, 0x3BC36E078F7515D7ULL, 0x5D0A12F27AD310D1ULL, 0x7F9D1A2E1EBE1327ULL,
+    0xDA3A361B1C5157B1ULL, 0xDCDD7D20903D0C25ULL, 0x36833336D068F707ULL, 0xCE68341F79893389ULL,
+    0xAB9090168DD05F34ULL, 0x43954B3252DC25E5ULL, 0xB438C2B67F98E5E9ULL, 0x10DCD78E3851A492ULL,
+    0xDBC27AB5447822BFULL, 0x9B3CDB65F82CA382ULL, 0xB67B7896167B4C84ULL, 0xBFCED1B0048EAC50ULL,
+    0xA9119B60369FFEBDULL, 0x1FFF7AC80904BF45ULL, 0xAC12FB171817EEE7ULL, 0xAF08DA9177DDA93DULL,
+    0x1B0CAB936E65C744ULL, 0xB559EB1D04E5E932ULL, 0xC37B45B3F8D6F2BAULL, 0xC3A9DC228CAAC9E9ULL,
+    0xF3B8B6675A6507FFULL, 0x9FC477DE4ED681DAULL, 0x67378D8ECCEF96CBULL, 0x6DD856D94D259236ULL,
+    0xA319CE15B0B4DB31ULL, 0x073973751F12DD5EULL, 0x8A8E849EB32781A5ULL, 0xE1925C71285279F5ULL,
+    0x74C04BF1790C0EFEULL, 0x4DDA48153C94938AULL, 0x9D266D6A1CC0542CULL, 0x7440FB816508C4FEULL,
+    0x13328503DF48229FULL, 0xD6BF7BAEE43CAC40ULL, 0x4838D65F6EF6748FULL, 0x1E152328F3318DEAULL,
+    0x8F8419A348F296BFULL, 0x72C8834A5957B511ULL, 0xD7A023A73260B45CULL, 0x94EBC8ABCFB56DAEULL,
+    0x9FC10D0F989993E0ULL, 0xDE68A2355B93CAE6ULL, 0xA44CFE79AE538BBEULL, 0x9D1D84FCCE371425ULL,
+    0x51D2B1AB2DDFB636ULL, 0x2FD7E4B9E72CD38CULL, 0x65CA5B96B7552210ULL, 0xDD69A0D8AB3B546DULL,
+    0x604D51B25FBF70E2ULL, 0x73AA8A564FB7AC9EULL, 0x1A8C1E992B941148ULL, 0xAAC40A2703D9BEA0ULL,
+    0x764DBEAE7FA4F3A6ULL, 0x1E99B96E70A9BE8BULL, 0x2C5E9DEB57EF4743ULL, 0x3A938FEE32D29981ULL,
+    0x26E6DB8FFDF5ADFEULL, 0x469356C504EC9F9DULL, 0xC8763C5B08D1908CULL, 0x3F6C6AF859D80055ULL,
+    0x7F7CC39420A3A545ULL, 0x9BFB227EBDF4C5CEULL, 0x89039D79D6FC5C5CULL, 0x8FE88B57305E2AB6ULL,
+    0xA09E8C8C35AB96DEULL, 0xFA7E393983325753ULL, 0xD6B6D0ECC617C699ULL, 0xDFEA21EA9E7557E3ULL,
+    0xB67C1FA481680AF8ULL, 0xCA1E3785A9E724E5ULL, 0x1CFC8BED0D681639ULL, 0xD18D8549D140CAEAULL,
+    0x4ED0FE7E9DC91335ULL, 0xE4DBF0634473F5D2ULL, 0x1761F93A44D5AEFEULL, 0x53898E4C3910DA55ULL,
+    0x734DE8181F6EC39AULL, 0x2680B122BAA28D97ULL, 0x298AF231C85BAFABULL, 0x7983EED3740847D5ULL,
+    0x66C1A2A1A60CD889ULL, 0x9E17E49642A3E4C1ULL, 0xEDB454E7BADC0805ULL, 0x50B704CAB602C329ULL,
+    0x4CC317FB9CDDD023ULL, 0x66B4835D9EAFEA22ULL, 0x219B97E26FFC81BDULL, 0x261E4E4C0A333A9DULL,
+    0x1FE2CCA76517DB90ULL, 0xD7504DFA8816EDBBULL, 0xB9571FA04DC089C8ULL, 0x1DDC0325259B27DEULL,
+    0xCF3F4688801EB9AAULL, 0xF4F5D05C10CAB243ULL, 0x38B6525C21A42B0EULL, 0x36F60E2BA4FA6800ULL,
+    0xEB3593803173E0CEULL, 0x9C4CD6257C5A3603ULL, 0xAF0C317D32ADAA8AULL, 0x258E5A80C7204C4BULL,
+    0x8B889D624D44885DULL, 0xF4D14597E660F855ULL, 0xD4347F66EC8941C3ULL, 0xE699ED85B0DFB40DULL,
+    0x2472F6207C2D0484ULL, 0xC2A1E7B5B459AEB5ULL, 0xAB4F6451CC1D45ECULL, 0x63767572AE3D6174ULL,
+    0xA59E0BD101731A28ULL, 0x116D0016CB948F09ULL, 0x2CF9C8CA052F6E9FULL, 0x0B090A7560A968E3ULL,
+    0xABEEDDB2DDE06FF1ULL, 0x58EFC10B06A2068DULL, 0xC6E57A78FBD986E0ULL, 0x2EAB8CA63CE802D7ULL,
+    0x14A195640116F336ULL, 0x7C0828DD624EC390ULL, 0xD74BBE77E6116AC7ULL, 0x804456AF10F5FB53ULL,
+    0xEBE9EA2ADF4321C7ULL, 0x03219A39EE587A30ULL, 0x49787FEF17AF9924ULL, 0xA1E9300CD8520548ULL,
+    0x5B45E522E4B1B4EFULL, 0xB49C3B3995091A36ULL, 0xD4490AD526F14431ULL, 0x12A8F216AF9418C2ULL,
+    0x001F837CC7350524ULL, 0x1877B51E57A764D5ULL, 0xA2853B80F17F58EEULL, 0x993E1DE72D36D310ULL,
+    0xB3598080CE64A656ULL, 0x252F59CF0D9F04BBULL, 0xD23C8E176D113600ULL, 0x1BDA0492E7E4586EULL,
+    0x21E0BD5026C619BFULL, 0x3B097ADAF088F94EULL, 0x8D14DEDB30BE846EULL, 0xF95CFFA23AF5F6F4ULL,
+    0x3871700761B3F743ULL, 0xCA672B91E9E4FA16ULL, 0x64C8E531BFF53B55ULL, 0x241260ED4AD1E87DULL,
+    0x106C09B972D2E822ULL, 0x7FBA195410E5CA30ULL, 0x7884D9BC6CB569D8ULL, 0x0647DFEDCD894A29ULL,
+    0x63573FF03E224774ULL, 0x4FC8E9560F91B123ULL, 0x1DB956E450275779ULL, 0xB8D91274B9E9D4FBULL,
+    0xA2EBEE47E2FBFCE1ULL, 0xD9F1F30CCD97FB09ULL, 0xEFED53D75FD64E6BULL, 0x2E6D02C36017F67FULL,
+    0xA9AA4D20DB084E9BULL, 0xB64BE8D8B25396C1ULL, 0x70CB6AF7C2D5BCF0ULL, 0x98F076A4F7A2322EULL,
+    0xBF84470805E69B5FULL, 0x94C3251F06F90CF3ULL, 0x3E003E616A6591E9ULL, 0xB925A6CD0421AFF3ULL,
+    0x61BDD1307C66E300ULL, 0xBF8D5108E27E0D48ULL, 0x240AB57A8B888B20ULL, 0xFC87614BAF287E07ULL,
+    0xEF02CDD06FFDB432ULL, 0xA1082C0466DF6C0AULL, 0x8215E577001332C8ULL, 0xD39BB9C3A48DB6CFULL,
+    0x2738259634305C14ULL, 0x61CF4F94C97DF93DULL, 0x1B6BACA2AE4E125BULL, 0x758F450C88572E0BULL,
+    0x959F587D507A8359ULL, 0xB063E962E045F54DULL, 0x60E8ED72C0DFF5D1ULL, 0x7B64978555326F9FULL,
+    0xFD080D236DA814BAULL, 0x8C90FD9B083F4558ULL, 0x106F72FE81E2C590ULL, 0x7976033A39F7D952ULL,
+    0xA4EC0132764CA04BULL, 0x733EA705FAE4FA77ULL, 0xB4D8F77BC3E56167ULL, 0x9E21F4F903B33FD9ULL,
+    0x9D765E419FB69F6DULL, 0xD30C088BA61EA5EFULL, 0x5D94337FBFAF7F5BULL, 0x1A4E4822EB4D7A59ULL,
+    0x6FFE73E81B637FB3ULL, 0xDDF957BC36D8B9CAULL, 0x64D0E29EEA8838B3ULL, 0x08DD9BDFD96B9F63ULL,
+    0x087E79E5A57D1D13ULL, 0xE328E230E3E2B3FBULL, 0x1C2559E30F0946BEULL, 0x720BF5F26F4D2EAAULL,
+    0xB0774D261CC609DBULL, 0x443F64EC5A371195ULL, 0x4112CF68649A260EULL, 0xD813F2FAB7F5C5CAULL,
+    0x660D3257380841EEULL, 0x59AC2C7873F910A3ULL, 0xE846963877671A17ULL, 0x93B633ABFA3469F8ULL,
+    0xC0C0F5A60EF4CDCFULL, 0xCAF21ECD4377B28CULL, 0x57277707199B8175ULL, 0x506C11B9D90E8B1DULL,
+    0xD83CC2687A19255FULL, 0x4A29C6465A314CD1ULL, 0xED2DF21216235097ULL, 0xB5635C95FF7296E2ULL,
+    0x22AF003AB672E811ULL, 0x52E762596BF68235ULL, 0x9AEBA33AC6ECC6B0ULL, 0x944F6DE09134DFB6ULL,
+    0x6C47BEC883A7DE39ULL, 0x6AD047C430A12104ULL, 0xA5B1CFDBA0AB4067ULL, 0x7C45D833AFF07862ULL,
+    0x5092EF950A16DA0BULL, 0x9338E69C052B8E7BULL, 0x455A4B4CFE30E3F5ULL, 0x6B02E63195AD0CF8ULL,
+    0x6B17B224BAD6BF27ULL, 0xD1E0CCD25BB9C169ULL, 0xDE0C89A556B9AE70ULL, 0x50065E535A213CF6ULL,
+    0x9C1169FA2777B874ULL, 0x78EDEFD694AF1EEDULL, 0x6DC93D9526A50E68ULL, 0xEE97F453F06791EDULL,
+    0x32AB0EDB696703D3ULL, 0x3A6853C7E70757A7ULL, 0x31865CED6120F37DULL, 0x67FEF95D92607890ULL,
+    0x1F2B1D1F15F6DC9CULL, 0xB69E38A8965C6B65ULL, 0xAA9119FF184CCCF4ULL, 0xF43C732873F24C13ULL,
+    0xFB4A3D794A9A80D2ULL, 0x3550C2321FD6109CULL, 0x371F77E76BB8417EULL, 0x6BFA9AAE5EC05779ULL,
+    0xCD04F3FF001A4778ULL, 0xE3273522064480CAULL, 0x9F91508BFFCFC14AULL, 0x049A7F41061A9E60ULL,
+    0xFCB6BE43A9F2FE9BULL, 0x08DE8A1C7797DA9BULL, 0x8F9887E6078735A1ULL, 0xB5B4071DBFC73A66ULL,
+    0x230E343DFBA08D33ULL, 0x43ED7F5A0FAE657DULL, 0x3A88A0FBBCB05C63ULL, 0x21874B8B4D2DBC4FULL,
+    0x1BDEA12E35F6A8C9ULL, 0x53C065C6C8E63528ULL, 0xE34A1D250E7A8D6BULL, 0xD6B04D3B7651DD7EULL,
+    0x5E90277E7CB39E2DULL, 0x2C046F22062DC67DULL, 0xB10BB459132D0A26ULL, 0x3FA9DDFB67E2F199ULL,
+    0x0E09B88E1914F7AFULL, 0x10E8B35AF3EEAB37ULL, 0x9EEDECA8E272B933ULL, 0xD4C718BC4AE8AE5FULL,
+    0x81536D601170FC20ULL, 0x91B534F885818A06ULL, 0xEC8177F83F900978ULL, 0x190E714FADA5156EULL,
+    0xB592BF39B0364963ULL, 0x89C350C893AE7DC1ULL, 0xAC042E70F8B383F2ULL, 0xB49B52E587A1EE60ULL,
+    0xFB152FE3FF26DA89ULL, 0x3E666E6F69AE2C15ULL, 0x3B544EBE544C19F9ULL, 0xE805A1E290CF2456ULL,
+    0x24B33C9D7ED25117ULL, 0xE74733427B72F0C1ULL, 0x0A804D18B7097475ULL, 0x57E3306D881EDB4FULL,
+    0x4AE7D6A36EB5DBCBULL, 0x2D8D5432157064C8ULL, 0xD1E649DE1E7F268BULL, 0x8A328A1CEDFE552CULL,
+    0x07A3AEC79624C7DAULL, 0x84547DDC3E203C94ULL, 0x990A98FD5071D263ULL, 0x1A4FF12616EEFC89ULL,
+    0xF6F7FD1431714200ULL, 0x30C05B1BA332F41CULL, 0x8D2636B81555A786ULL, 0x46C9FEB55D120902ULL,
+    0xCCEC0A73B49C9921ULL, 0x4E9D2827355FC492ULL, 0x19EBB029435DCB0FULL, 0x4659D2B743848A2CULL,
+    0x963EF2C96B33BE31ULL, 0x74F85198B05A2E7DULL, 0x5A0F544DD2B1FB18ULL, 0x03727073C2E134B1ULL,
+    0xC7F6AA2DE59AEA61ULL, 0x352787BAA0D7C22FULL, 0x9853EAB63B5E0B35ULL, 0xABBDCDD7ED5C0860ULL,
+    0xCF05DAF5AC8D77B0ULL, 0x49CAD48CEBF4A71EULL, 0x7A4C10EC2158C4A6ULL, 0xD9E92AA246BF719EULL,
+    0x13AE978D09FE5557ULL, 0x730499AF921549FFULL, 0x4E4B705B92903BA4ULL, 0xFF577222C14F0A3AULL,
+    0x55B6344CF97AAFAEULL, 0xB862225B055B6960ULL, 0xCAC09AFBDDD2CDB4ULL, 0xDAF8E9829FE96B5FULL,
+    0xB5FDFC5D3132C498ULL, 0x310CB380DB6F7503ULL, 0xE87FBB46217A360EULL, 0x2102AE466EBB1148ULL,
+    0xF8549E1A3AA5E00DULL, 0x07A69AFDCC42261AULL, 0xC4C118BFE78FEAAEULL, 0xF9F4892ED96BD438ULL,
+    0x1AF3DBE25D8F45DAULL, 0xF5B4B0B0D2DEEEB4ULL, 0x962ACEEFA82E1C84ULL, 0x046E3ECAAF453CE9ULL,
+    0xF05D129681949A4CULL, 0x964781CE734B3C84ULL, 0x9C2ED44081CE5FBDULL, 0x522E23F3925E319EULL,
+    0x177E00F9FC32F791ULL, 0x2BC60A63A6F3B3F2ULL, 0x222BBFAE61725606ULL, 0x486289DDCC3D6780ULL,
+    0x7DC7785B8EFDFC80ULL, 0x8AF38731C02BA980ULL, 0x1FAB64EA29A2DDF7ULL, 0xE4D9429322CD065AULL,
+    0x9DA058C67844F20CULL, 0x24C0E332B70019B0ULL, 0x233003B5A6CFE6ADULL, 0xD586BD01C5C217F6ULL,
+    0x5E5637885F29BC2BULL, 0x7EBA726D8C94094BULL, 0x0A56A5F0BFE39272ULL, 0xD79476A84EE20D06ULL,
+    0x9E4C1269BAA4BF37ULL, 0x17EFEE45B0DEE640ULL, 0x1D95B0A5FCF90BC6ULL, 0x93CBE0B699C2585DULL,
+    0x65FA4F227A2B6D79ULL, 0xD5F9E858292504D5ULL, 0xC2B5A03F71471A6FULL, 0x59300222B4561E00ULL,
+    0xCE2F8642CA0712DCULL, 0x7CA9723FBB2E8988ULL, 0x2785338347F2BA08ULL, 0xC61BB3A141E50E8CULL,
+    0x150F361DAB9DEC26ULL, 0x9F6A419D382595F4ULL, 0x64A53DC924FE7AC9ULL, 0x142DE49FFF7A7C3DULL,
+    0x0C335248857FA9E7ULL, 0x0A9C32D5EAE45305ULL, 0xE6C42178C4BBB92EULL, 0x71F1CE2490D20B07ULL,
+    0xF1BCC3D275AFE51AULL, 0xE728E8C83C334074ULL, 0x96FBF83A12884624ULL, 0x81A1549FD6573DA5ULL,
+    0x5FA7867CAF35E149ULL, 0x56986E2EF3ED091BULL, 0x917F1DD5F8886C61ULL, 0xD20D8C88C8FFE65FULL,
+    0x31D71DCE64B2C310ULL, 0xF165B587DF898190ULL, 0xA57E6339DD2CF3A0ULL, 0x1EF6E6DBB1961EC9ULL,
+    0x70CC73D90BC26E24ULL, 0xE21A6B35DF0C3AD7ULL, 0x003A93D8B2806962ULL, 0x1C99DED33CB890A1ULL,
+    0xCF3145DE0ADD4289ULL, 0xD0E4427A5514FB72ULL, 0x77C621CC9FB3A483ULL, 0x67A34DAC4356550BULL,
+    0xF8D626AAAF278509ULL
 };
 
-// 标准 Polyglot 重点前导锚点与确定性扩展表（保证 781 个 64-bit 键高熵无碰撞）
-[[nodiscard]] consteval PolyglotKeyTable build_polyglot_keys() noexcept {
-    PolyglotKeyTable t{};
-    // 前 16 个官方 Polyglot 基准种子与 SplitMix64 展开
-    constexpr std::array<uint64_t, 8> kSeeds = {
-        0x9D39247E33776D41ULL, 0x2AF7398005AAA5C7ULL,
-        0x44DB015024623547ULL, 0x9C15F73E62A76AE2ULL,
-        0x75834465489C0C89ULL, 0x3290AC3A203001BFULL,
-        0x0FBBAD1F61042279ULL, 0xE83A908FF2FB60CAULL
-    };
-    uint64_t state = 0x463B96181691FC9CULL;
-    for (size_t i = 0; i < 781; ++i) {
-        state ^= kSeeds[i & 7U];
-        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
-        z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
-        t.keys[i] = z ^ (z >> 31U);
+// 将 UTF-8 或系统 ANSI 路径安全转换为跨平台 std::filesystem::path（解决 Windows 中文路径打不开问题）
+[[nodiscard]] inline std::filesystem::path to_fs_path(const std::string& raw) {
+#if defined(_WIN32)
+    if (raw.empty()) return {};
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (wlen <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        wlen = MultiByteToWideChar(cp, flags, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
     }
-    return t;
+    if (wlen > 0) {
+        std::wstring wide(static_cast<size_t>(wlen), L'\0');
+        MultiByteToWideChar(cp, flags, raw.data(), static_cast<int>(raw.size()), wide.data(), wlen);
+        return std::filesystem::path(std::move(wide));
+    }
+    return std::filesystem::path(raw);
+#else
+    return std::filesystem::path(raw);
+#endif
 }
 
-inline constexpr PolyglotKeyTable kPolyKeys = build_polyglot_keys();
-
-// 计算局面的 Polyglot 64-bit Zobrist 哈希
+// 计算局面的标准 Polyglot 64-bit Zobrist 哈希
 [[nodiscard]] inline uint64_t compute_key(const Position& pos) noexcept {
     uint64_t h = 0ULL;
 
@@ -170,15 +439,15 @@ inline constexpr PolyglotKeyTable kPolyKeys = build_polyglot_keys();
         const int poly_piece = static_cast<int>(piece_type(p)) * 2 +
                                (piece_color(p) == Color::White ? 1 : 0);
         const size_t idx = static_cast<size_t>(poly_piece) * 64U + sq_index(sq);
-        h ^= kPolyKeys.keys[idx];
+        h ^= kPolyglotRandom[idx];
     }
 
     // 2. 易位权哈希 [768..771]
     const CastlingRights cr = pos.castling_rights();
-    if ((cr & CastlingRights::WhiteKingside)  != CastlingRights::None) h ^= kPolyKeys.keys[768];
-    if ((cr & CastlingRights::WhiteQueenside) != CastlingRights::None) h ^= kPolyKeys.keys[769];
-    if ((cr & CastlingRights::BlackKingside)  != CastlingRights::None) h ^= kPolyKeys.keys[770];
-    if ((cr & CastlingRights::BlackQueenside) != CastlingRights::None) h ^= kPolyKeys.keys[771];
+    if ((cr & CastlingRights::WhiteKingside)  != CastlingRights::None) h ^= kPolyglotRandom[768];
+    if ((cr & CastlingRights::WhiteQueenside) != CastlingRights::None) h ^= kPolyglotRandom[769];
+    if ((cr & CastlingRights::BlackKingside)  != CastlingRights::None) h ^= kPolyglotRandom[770];
+    if ((cr & CastlingRights::BlackQueenside) != CastlingRights::None) h ^= kPolyglotRandom[771];
 
     // 3. 过路兵列哈希 [772..779]：仅当走子方在过路兵目标格斜后方确实存在己方兵时才异或
     const Square ep = pos.ep_square();
@@ -187,13 +456,13 @@ inline constexpr PolyglotKeyTable kPolyKeys = build_polyglot_keys();
         const Bitboard our_pawns = pos.pieces(us, PieceType::Pawn);
         const Bitboard ep_attackers = attacks::pawn_attacks(~us, ep) & our_pawns;
         if (ep_attackers.any()) {
-            h ^= kPolyKeys.keys[772U + file_of(ep)];
+            h ^= kPolyglotRandom[772U + file_of(ep)];
         }
     }
 
     // 4. 走子方哈希 [780]（白方走子时异或）
     if (pos.side_to_move() == Color::White) {
-        h ^= kPolyKeys.keys[780];
+        h ^= kPolyglotRandom[780];
     }
 
     return h;
@@ -213,6 +482,18 @@ struct Entry {
 
 static_assert(sizeof(Entry) == 16, "Polyglot Entry must be 16 bytes");
 
+[[nodiscard]] inline Entry decode_raw_entry(const uint8_t* raw) noexcept {
+    uint64_t be_key = 0;
+    uint16_t be_mv  = 0;
+    uint16_t be_w   = 0;
+    uint32_t be_lrn = 0;
+    std::memcpy(&be_key, raw + 0,  sizeof(uint64_t));
+    std::memcpy(&be_mv,  raw + 8,  sizeof(uint16_t));
+    std::memcpy(&be_w,   raw + 10, sizeof(uint16_t));
+    std::memcpy(&be_lrn, raw + 12, sizeof(uint32_t));
+    return Entry{ bswap64(be_key), bswap16(be_mv), bswap16(be_w), bswap32(be_lrn) };
+}
+
 // 将 Polyglot 16-bit 走法解码并匹配当前局面的合法引擎 Move
 // Polyglot Move 位格式:
 //   bits  0.. 2 : to_file   (0..7)
@@ -230,17 +511,9 @@ static_assert(sizeof(Entry) == 16, "Polyglot Entry must be 16 bytes");
     const uint8_t promo  = static_cast<uint8_t>((poly_move >> 12U) & 0x07U);
 
     const Square from = make_square(from_f, from_r);
-    Square       to   = make_square(to_f, to_r);
+    const Square to   = make_square(to_f, to_r);
 
-    // Polyglot 将王车易位编码为 e1h1 / e1a1 / e8h8 / e8a8（王移向己方车格），转化为标准目标格
-    const Piece moved = pos.piece_on(from);
-    if (piece_type(moved) == PieceType::King) {
-        if (from == Square::e1 && to == Square::h1) to = Square::g1;
-        else if (from == Square::e1 && to == Square::a1) to = Square::c1;
-        else if (from == Square::e8 && to == Square::h8) to = Square::g8;
-        else if (from == Square::e8 && to == Square::a8) to = Square::c8;
-    }
-
+    // Polyglot 将标准王车易位编码为 e1h1 / e1a1 / e8h8 / e8a8（与引擎内部 King-captures-Rook 编码天然一致）
     MoveList legal_moves;
     generate_legal_moves(pos, legal_moves);
 
@@ -261,51 +534,77 @@ static_assert(sizeof(Entry) == 16, "Polyglot Entry must be 16 bytes");
 
 class OpeningBook {
 public:
-    OpeningBook() = default;
+    OpeningBook() {
+        std::random_device rd;
+        const uint64_t seed =
+            (static_cast<uint64_t>(rd()) << 32U) ^
+            static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        rng_.seed(seed);
+    }
 
-    // 加载本地 .bin Polyglot 开局库文件（16 字节 Big-Endian 条目）并按 key 排序以供二分查找
-    bool load(const std::string& path) {
-        entries_.clear();
-        loaded_path_.clear();
+    // 加载本地 .bin Polyglot 开局库（支持 UTF-8/GBK 中文路径、引擎目录相对路径回退、中小库一次整块读入 & 超大库零内存磁盘二分查找）
+    bool load(const std::string& path, const std::string& fallback_dir = "") {
+        clear();
         if (path.empty() || path == "<empty>") return false;
 
-        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        std::vector<std::filesystem::path> candidates;
+        const std::filesystem::path primary = to_fs_path(path);
+        candidates.push_back(primary);
+        if (!primary.is_absolute() && !fallback_dir.empty()) {
+            const std::filesystem::path base = to_fs_path(fallback_dir);
+            candidates.push_back(base / primary);
+            candidates.push_back(base / "books" / primary);
+        }
+
+        std::ifstream ifs;
+        std::filesystem::path opened_path;
+        for (const auto& cand : candidates) {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(cand, ec)) continue;
+            ifs.open(cand, std::ios::binary | std::ios::ate);
+            if (ifs.is_open()) {
+                opened_path = cand;
+                break;
+            }
+        }
         if (!ifs.is_open()) return false;
 
-        const auto file_size = static_cast<size_t>(ifs.tellg());
-        if (file_size < sizeof(Entry) || (file_size % sizeof(Entry)) != 0) {
+        const std::streampos end_pos = ifs.tellg();
+        if (end_pos < static_cast<std::streampos>(sizeof(Entry))) {
+            return false;
+        }
+        const uint64_t file_size = static_cast<uint64_t>(end_pos);
+        if ((file_size % sizeof(Entry)) != 0ULL) {
             return false;
         }
 
-        const size_t num_entries = file_size / sizeof(Entry);
-        ifs.seekg(0, std::ios::beg);
+        const size_t num_entries = static_cast<size_t>(file_size / sizeof(Entry));
+        static constexpr uint64_t kMaxInMemoryBytes = 64ULL * 1024ULL * 1024ULL; // 64 MB 阈值
 
-        entries_.resize(num_entries);
-        for (size_t i = 0; i < num_entries; ++i) {
-            uint64_t be_key = 0;
-            uint16_t be_mv  = 0;
-            uint16_t be_w   = 0;
-            uint32_t be_lrn = 0;
+        if (file_size <= kMaxInMemoryBytes) {
+            ifs.seekg(0, std::ios::beg);
+            std::vector<uint8_t> raw_buf(static_cast<size_t>(file_size));
+            if (!ifs.read(reinterpret_cast<char*>(raw_buf.data()), static_cast<std::streamsize>(file_size))) {
+                return false;
+            }
 
-            ifs.read(reinterpret_cast<char*>(&be_key), sizeof(uint64_t));
-            ifs.read(reinterpret_cast<char*>(&be_mv),  sizeof(uint16_t));
-            ifs.read(reinterpret_cast<char*>(&be_w),   sizeof(uint16_t));
-            ifs.read(reinterpret_cast<char*>(&be_lrn), sizeof(uint32_t));
+            entries_.resize(num_entries);
+            for (size_t i = 0; i < num_entries; ++i) {
+                entries_[i] = decode_raw_entry(raw_buf.data() + i * sizeof(Entry));
+            }
 
-            entries_[i].key      = bswap64(be_key);
-            entries_[i].raw_move = bswap16(be_mv);
-            entries_[i].weight   = bswap16(be_w);
-            entries_[i].learn    = bswap32(be_lrn);
-        }
-
-        if (!ifs.good() && !ifs.eof()) {
-            entries_.clear();
-            return false;
-        }
-
-        // 确保按 key 严格升序以支持 std::lower_bound O(log N) 二分查找
-        if (!std::is_sorted(entries_.begin(), entries_.end())) {
-            std::sort(entries_.begin(), entries_.end());
+            // 确保按 key 严格升序以支持 std::lower_bound O(log N) 二分查找
+            if (!std::is_sorted(entries_.begin(), entries_.end())) {
+                std::sort(entries_.begin(), entries_.end());
+            }
+            disk_mode_ = false;
+            disk_entry_count_ = 0;
+        } else {
+            // 超大开局库（> 64MB）：采用磁盘流 O(log N) 二分查找，避免内存暴涨与 GUI 卡顿超时
+            ifs.seekg(0, std::ios::beg);
+            disk_stream_ = std::move(ifs);
+            disk_mode_ = true;
+            disk_entry_count_ = num_entries;
         }
 
         loaded_path_ = path;
@@ -314,13 +613,16 @@ public:
 
     // 注入内存开局库条目（用于单元测试验证 16 字节二分查找流程）
     void insert_entry_for_test(uint64_t key, uint16_t poly_move, uint16_t weight = 100) {
+        disk_mode_ = false;
+        disk_entry_count_ = 0;
+        if (disk_stream_.is_open()) disk_stream_.close();
         entries_.push_back(Entry{key, poly_move, weight, 0});
         std::sort(entries_.begin(), entries_.end());
     }
 
     // 将当前开局库条目按 16 字节大端序 (Big-Endian) 导出为标准 .bin 文件（用于自检测试 BookPath 加载）
     bool save(const std::string& path) const {
-        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(to_fs_path(path), std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) return false;
         for (const auto& e : entries_) {
             const uint64_t be_key = bswap64(e.key);
@@ -336,49 +638,142 @@ public:
     }
 
     void clear() noexcept {
+        std::lock_guard<std::mutex> lk(io_mtx_);
         entries_.clear();
+        if (disk_stream_.is_open()) {
+            disk_stream_.close();
+        }
+        disk_mode_ = false;
+        disk_entry_count_ = 0;
         loaded_path_.clear();
     }
 
-    [[nodiscard]] bool is_loaded() const noexcept { return !entries_.empty(); }
-    [[nodiscard]] size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] bool is_loaded() const noexcept {
+        return disk_mode_ ? (disk_entry_count_ > 0) : !entries_.empty();
+    }
+    [[nodiscard]] size_t size() const noexcept {
+        return disk_mode_ ? disk_entry_count_ : entries_.size();
+    }
     [[nodiscard]] const std::string& path() const noexcept { return loaded_path_; }
 
-    // 二分查找当前局面的开局库走法（同時兼容 Polyglot 键与引擎原生 Zobrist 键）
-    [[nodiscard]] Move probe(const Position& pos) const noexcept {
-        if (entries_.empty()) return Move::null();
+    // 二分查找当前局面的开局库走法：
+    //   best_move_only == false（默认）：按权重随机选招（加权轮盘赌）
+    //   best_move_only == true         ：固定选取权重最高的走法
+    [[nodiscard]] Move probe(const Position& pos, bool best_move_only = false) const noexcept {
+        if (!is_loaded()) return Move::null();
 
-        // 1. 尝试标准 Polyglot 64-bit Zobrist Key 二分查找
+        // 1. 标准 Polyglot 64-bit Zobrist Key 二分查找
         const uint64_t poly_key = compute_key(pos);
-        if (const Move m = binary_search_key(pos, poly_key); !m.is_none()) {
+        if (const Move m = select_move_for_key(pos, poly_key, best_move_only); !m.is_none()) {
             return m;
         }
 
-        // 2. 兼容引擎内部 Zobrist Key 二分查找
-        return binary_search_key(pos, pos.zobrist_key());
+        // 2. 兼容引擎内部 Zobrist Key 回退查找
+        return select_move_for_key(pos, pos.zobrist_key(), best_move_only);
     }
 
 private:
-    std::vector<Entry> entries_{};
-    std::string        loaded_path_{};
+    std::vector<Entry>      entries_{};
+    mutable std::ifstream   disk_stream_{};
+    mutable std::mutex      io_mtx_{};
+    mutable std::mt19937_64 rng_{};
+    bool                    disk_mode_ = false;
+    size_t                  disk_entry_count_ = 0;
+    std::string             loaded_path_{};
 
-    [[nodiscard]] Move binary_search_key(const Position& pos, uint64_t target_key) const noexcept {
-        Entry dummy{};
-        dummy.key = target_key;
-
-        auto it = std::lower_bound(entries_.begin(), entries_.end(), dummy);
-        Move best_move = Move::null();
-        uint32_t best_weight = 0;
-
-        while (it != entries_.end() && it->key == target_key) {
-            const Move decoded = decode_polyglot_move(pos, it->raw_move);
-            if (!decoded.is_none() && static_cast<uint32_t>(it->weight) >= best_weight) {
-                best_weight = it->weight;
-                best_move   = decoded;
-            }
-            ++it;
+    [[nodiscard]] bool read_disk_entry(size_t index, Entry& out) const noexcept {
+        if (index >= disk_entry_count_ || !disk_stream_.is_open()) return false;
+        uint8_t raw[sizeof(Entry)]{};
+        disk_stream_.clear();
+        disk_stream_.seekg(static_cast<std::streamoff>(index * sizeof(Entry)), std::ios::beg);
+        if (!disk_stream_.read(reinterpret_cast<char*>(raw), sizeof(Entry))) {
+            return false;
         }
-        return best_move;
+        out = decode_raw_entry(raw);
+        return true;
+    }
+
+    [[nodiscard]] Move select_move_for_key(const Position& pos, uint64_t target_key, bool best_move_only) const noexcept {
+        struct WeightedMove {
+            Move     move;
+            uint32_t weight;
+        };
+        std::vector<WeightedMove> positive_candidates;
+        std::vector<WeightedMove> zero_candidates;
+
+        auto collect_entry = [&](const Entry& e) {
+            const Move decoded = decode_polyglot_move(pos, e.raw_move);
+            if (decoded.is_none()) return;
+            if (e.weight > 0) {
+                positive_candidates.push_back(WeightedMove{ decoded, static_cast<uint32_t>(e.weight) });
+            } else {
+                zero_candidates.push_back(WeightedMove{ decoded, 1U });
+            }
+        };
+
+        if (!disk_mode_) {
+            Entry dummy{};
+            dummy.key = target_key;
+            auto it = std::lower_bound(entries_.begin(), entries_.end(), dummy);
+            while (it != entries_.end() && it->key == target_key) {
+                collect_entry(*it);
+                ++it;
+            }
+        } else {
+            std::lock_guard<std::mutex> lk(io_mtx_);
+            size_t lo = 0;
+            size_t hi = disk_entry_count_;
+            Entry cur{};
+            while (lo < hi) {
+                const size_t mid = lo + (hi - lo) / 2;
+                if (!read_disk_entry(mid, cur)) return Move::null();
+                if (cur.key < target_key) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            for (size_t idx = lo; idx < disk_entry_count_; ++idx) {
+                if (!read_disk_entry(idx, cur) || cur.key != target_key) break;
+                collect_entry(cur);
+            }
+        }
+
+        const auto& pool = !positive_candidates.empty() ? positive_candidates : zero_candidates;
+        if (pool.empty()) return Move::null();
+
+        if (best_move_only || pool.size() == 1) {
+            Move best_mv = pool[0].move;
+            uint32_t best_w = pool[0].weight;
+            for (size_t i = 1; i < pool.size(); ++i) {
+                if (pool[i].weight > best_w) {
+                    best_w = pool[i].weight;
+                    best_mv = pool[i].move;
+                }
+            }
+            return best_mv;
+        }
+
+        uint64_t total_weight = 0ULL;
+        for (const auto& c : pool) {
+            total_weight += c.weight;
+        }
+        if (total_weight == 0ULL) return pool[0].move;
+
+        uint64_t r = 0ULL;
+        {
+            std::lock_guard<std::mutex> lk(io_mtx_);
+            std::uniform_int_distribution<uint64_t> dist(0ULL, total_weight - 1ULL);
+            r = dist(rng_);
+        }
+        uint64_t acc = 0ULL;
+        for (const auto& c : pool) {
+            acc += c.weight;
+            if (r < acc) {
+                return c.move;
+            }
+        }
+        return pool.back().move;
     }
 };
 
@@ -394,19 +789,38 @@ struct WdlProbabilities {
     int loss_permill = 333;
 };
 
-// WDL 归一化基准参数（纯显示层，使 +1.00 = 100 cp 严格对应约 50% 胜率，不影响内部搜索）
-[[nodiscard]] inline double wdl_win50_internal_unit(int piece_count) noexcept {
-    const double m = std::clamp(static_cast<double>(piece_count), 6.0, 32.0) / 32.0;
-    return 240.0 + 120.0 * m; // 残局 ~262，中开局 ~360（内部单位）
+// Stockfish 标准加权子力：material = P + 3N + 3B + 5R + 9Q（标准开局 = 78）
+[[nodiscard]] inline int wdl_material_count(const Position& pos) noexcept {
+    const int pawns   = (pos.pieces(Color::White, PieceType::Pawn)   | pos.pieces(Color::Black, PieceType::Pawn)).popcount();
+    const int knights = (pos.pieces(Color::White, PieceType::Knight) | pos.pieces(Color::Black, PieceType::Knight)).popcount();
+    const int bishops = (pos.pieces(Color::White, PieceType::Bishop) | pos.pieces(Color::Black, PieceType::Bishop)).popcount();
+    const int rooks   = (pos.pieces(Color::White, PieceType::Rook)   | pos.pieces(Color::Black, PieceType::Rook)).popcount();
+    const int queens  = (pos.pieces(Color::White, PieceType::Queen)  | pos.pieces(Color::Black, PieceType::Queen)).popcount();
+    return pawns + 3 * knights + 3 * bishops + 5 * rooks + 9 * queens;
 }
 
-[[nodiscard]] inline int normalize_score_to_cp(int raw_internal_score, int piece_count) noexcept {
-    const double a = wdl_win50_internal_unit(piece_count);
+// WDL 归一化三次多项式模型（基于 500 局 20+0.2 UHO 干净自对弈 71,122 步联合 MLE 拟合，纯显示层）
+// m = clamp(material, 4, 78) / 58.0；使 +1.00 = 100 cp 从残局到开局全阶段严格对应约 50% 胜率
+[[nodiscard]] inline std::pair<double, double> wdl_win_rate_params(int material) noexcept {
+    const double m = std::clamp(static_cast<double>(material), 4.0, 78.0) / 58.0;
+    constexpr double as[4] = { -251.709677,  804.682077, -847.979283, 555.650887 };
+    constexpr double bs[4] = {   36.665549,  -41.865538,   21.289696,  72.912898 };
+    const double a = ((as[0] * m + as[1]) * m + as[2]) * m + as[3];
+    const double b = ((bs[0] * m + bs[1]) * m + bs[2]) * m + bs[3];
+    return { a, b };
+}
+
+[[nodiscard]] inline double wdl_win50_internal_unit(int material) noexcept {
+    return wdl_win_rate_params(material).first;
+}
+
+[[nodiscard]] inline int normalize_score_to_cp(int raw_internal_score, int material) noexcept {
+    const double a = wdl_win50_internal_unit(material);
     return static_cast<int>(std::round(100.0 * static_cast<double>(raw_internal_score) / a));
 }
 
-// 直接基于内部评分 raw_internal_score 与盘面总子力计算 WDL 千分比，严格满足 W + D + L == 1000
-[[nodiscard]] inline WdlProbabilities compute_wdl(int raw_internal_score, int piece_count) noexcept {
+// 直接基于内部评分 raw_internal_score 与加权子力 material 计算 WDL 千分比，严格满足 W + D + L == 1000
+[[nodiscard]] inline WdlProbabilities compute_wdl(int raw_internal_score, int material) noexcept {
     if (raw_internal_score >= search::kTbWinThreshold) {
         return WdlProbabilities{ 1000, 0, 0 };
     }
@@ -414,9 +828,7 @@ struct WdlProbabilities {
         return WdlProbabilities{ 0, 0, 1000 };
     }
 
-    const double m = std::clamp(static_cast<double>(piece_count), 6.0, 32.0) / 32.0;
-    const double a = wdl_win50_internal_unit(piece_count);
-    const double b = 75.0 + 25.0 * m;
+    const auto [a, b] = wdl_win_rate_params(material);
 
     const auto sigmoid = [](double x) noexcept -> double {
         return 1.0 / (1.0 + std::exp(-x));
@@ -475,11 +887,16 @@ inline void apply_thread_numa_policy(size_t thread_idx, size_t total_threads, Nu
 #if defined(_WIN32)
     const DWORD_PTR mask = (static_cast<DWORD_PTR>(1) << (target_cpu % (sizeof(DWORD_PTR) * 8)));
     SetThreadAffinityMask(GetCurrentThread(), mask);
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(target_cpu, &cpuset);
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#elif defined(__ANDROID__)
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(target_cpu, &cpuset);
+    sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
 #else
     (void)target_cpu;
 #endif
@@ -511,7 +928,8 @@ struct TimeAllocation {
     const GoParameters& go,
     Color us,
     int fullmove_number,
-    int64_t move_overhead_ms = 100) noexcept
+    int64_t move_overhead_ms = 100,
+    bool ponder_enabled = false) noexcept
 {
     const int64_t overhead = std::clamp<int64_t>(move_overhead_ms, 10, 2000);
 
@@ -537,6 +955,9 @@ struct TimeAllocation {
         if (go.movestogo > 0) {
             const int mtg = std::clamp(go.movestogo, 1, 50);
             int64_t opt = (usable_time / mtg) + (my_inc * 4) / 5;
+            if (ponder_enabled) {
+                opt = (opt * 5) / 4; // 开启 Ponder 时适度放大理想时间配额（+25%）
+            }
             int64_t max_t = std::min<int64_t>(usable_time * 8 / 10, opt * 2);
             opt   = std::clamp<int64_t>(opt, 10, usable_time);
             max_t = std::clamp<int64_t>(max_t, opt, usable_time);
@@ -556,6 +977,11 @@ struct TimeAllocation {
         // 剩余时间充裕（>= 60s）时适度放宽基础配额（1.15x），把省在钟里的冗余时间投入计算
         if (usable_time >= 60000) {
             optimum = (optimum * 115) / 100;
+        }
+
+        // 开启 Ponder 时参考 Stockfish 给予 +25% 软时间加成（命中 ponderhit 时可利用后台已算时间快速落子）
+        if (ponder_enabled) {
+            optimum = (optimum * 5) / 4;
         }
 
         // 2. 单步硬上限控制在 3.5x optimum 与 45% 剩余时间之内，防止单步透支
@@ -594,7 +1020,7 @@ struct MultiPvLine {
     std::vector<Move> pv           = {};
 };
 
-[[nodiscard]] inline std::string format_uci_score(int score, int piece_count = 32) {
+[[nodiscard]] inline std::string format_uci_score(int score, int material = 78) {
     std::ostringstream oss;
     if (score >= search::kMateThreshold) {
         const int plies_to_mate = search::kMateScore - score;
@@ -614,7 +1040,7 @@ struct MultiPvLine {
     }
     else {
         // WDL 归一化显示：+100 cp 对应约 50% 胜率（仅作用于显示，不改动内部搜索评估）
-        const int cp = normalize_score_to_cp(score, piece_count);
+        const int cp = normalize_score_to_cp(score, material);
         oss << "cp " << cp;
     }
     return oss.str();
@@ -623,16 +1049,17 @@ struct MultiPvLine {
 [[nodiscard]] inline std::string format_uci_info_line(
     const MultiPvLine& line,
     bool show_wdl,
-    int piece_count)
+    int material,
+    bool chess960 = false)
 {
     std::ostringstream oss;
     oss << "info depth " << line.depth
         << " seldepth " << line.seldepth
         << " multipv " << line.multipv_rank
-        << " score " << format_uci_score(line.score, piece_count);
+        << " score " << format_uci_score(line.score, material);
 
     if (show_wdl) {
-        const WdlProbabilities wdl = compute_wdl(line.score, piece_count);
+        const WdlProbabilities wdl = compute_wdl(line.score, material);
         oss << " wdl " << wdl.win_permill << " " << wdl.draw_permill << " " << wdl.loss_permill;
     }
 
@@ -644,7 +1071,7 @@ struct MultiPvLine {
         << " pv";
 
     for (Move m : line.pv) {
-        oss << " " << m.to_uci();
+        oss << " " << m.to_uci(chess960);
     }
     return oss.str();
 }
@@ -676,6 +1103,16 @@ inline std::string get_executable_directory() {
             return p.substr(0, slash + 1);
         }
     }
+#elif defined(__APPLE__)
+    char buffer[1024];
+    uint32_t size = sizeof(buffer);
+    if (_NSGetExecutablePath(buffer, &size) == 0) {
+        std::string p(buffer);
+        const size_t slash = p.find_last_of('/');
+        if (slash != std::string::npos) {
+            return p.substr(0, slash + 1);
+        }
+    }
 #endif
     return "./";
 }
@@ -685,9 +1122,12 @@ struct EngineOptions {
     size_t      threads = 1;
     NumaPolicy  numa_policy = NumaPolicy::System;
     size_t      multi_pv = 1;
-    bool        ponder = true; // 严格对标 Stockfish 官方默认：默认关闭 Ponder，杜绝平台异步死锁！
+    bool        ponder = false;      // 严格对标 Stockfish 官方默认：默认关闭 Ponder
+    bool        uci_chess960 = false; // Chess960 / FRC / DFRC 模式开关
     bool        uci_show_wdl = true;
-    std::string book_path = "";
+    bool        own_book = true;     // 是否启用内置 Polyglot 开局库查库
+    bool        book_best_move = false; // false: 按权重随机选招；true: 固定选最高权重招法
+    std::string book_path = "<empty>";
     std::string eval_file = "<embedded>";
     int64_t     move_overhead_ms = 200; // 网络通信与平台传输保护延迟（毫秒）
     std::string style = "Normal"; // 棋风预设：Normal / Aggressive / Solid
@@ -746,7 +1186,7 @@ public:
         }
 
         // 启动时即刻输出引擎标识与 NNUE 加载状态（对标 Stockfish 启动横幅，无论命令行还是双击均立即可见）
-        out_ << "SparkFish 4.1-dev261128L1 by SparkFish Team\n";
+        out_ << "SparkFish-261207L3 by SparkFish Team\n";
         if (shared_evaluator_->is_network_loaded()) {
             out_ << "info string NNUE: \"" << options_.eval_file << "\" loaded and verified (69,278,980 bytes)\n";
         }
@@ -874,10 +1314,85 @@ private:
     std::vector<std::unique_ptr<HelperWorker>> helper_pool_{};
 
     std::atomic<bool>                 searching_{ false };
-    std::atomic<bool>                 in_ponder_{ false };
-    std::atomic<bool>                 fast_stop_{ false };
-    std::atomic<int64_t>              ponder_soft_ms_{ 0 };
-    std::atomic<int64_t>              ponder_hard_ms_{ 0 };
+    search::SearchControl             search_ctrl_{};
+    std::mutex                        ponder_mtx_{};
+    std::condition_variable           ponder_cv_{};
+
+    [[nodiscard]] static std::string to_lower_ascii(std::string_view sv) {
+        std::string out(sv);
+        for (char& ch : out) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        return out;
+    }
+
+    [[nodiscard]] static bool parse_bool_option(std::string_view sv) noexcept {
+        if (sv == "1") return true;
+        if (sv.size() == 4) {
+            return (std::tolower(static_cast<unsigned char>(sv[0])) == 't' &&
+                    std::tolower(static_cast<unsigned char>(sv[1])) == 'r' &&
+                    std::tolower(static_cast<unsigned char>(sv[2])) == 'u' &&
+                    std::tolower(static_cast<unsigned char>(sv[3])) == 'e');
+        }
+        return false;
+    }
+
+    [[nodiscard]] Move resolve_legal_ponder_move(
+        const Position& root_pos,
+        Move best_move,
+        Move candidate_ponder,
+        bool prefer_book = false) const noexcept
+    {
+        if (!options_.ponder || best_move.is_none()) return Move::null();
+
+        Position child = root_pos;
+        StateInfo st{};
+        child.make_move(best_move, st);
+
+        MoveList child_legal;
+        generate_legal_moves(child, child_legal);
+        if (child_legal.empty()) return Move::null();
+
+        auto is_legal = [&](Move m) noexcept -> bool {
+            if (m.is_none()) return false;
+            for (Move lm : child_legal) {
+                if (lm == m) return true;
+            }
+            return false;
+        };
+
+        // 1. 优先校验 PV 提供的候选 ponder 着法是否合法
+        if (is_legal(candidate_ponder)) {
+            return candidate_ponder;
+        }
+
+        // 2. 若本次出招来自开局库（仅非 Chess960 标准局面），优先探测开局库中的对手最可能应着
+        if (prefer_book && !options_.uci_chess960 && !root_pos.is_chess960() && options_.own_book && book_.is_loaded()) {
+            const Move book_reply = book_.probe(child, true);
+            if (is_legal(book_reply)) {
+                return book_reply;
+            }
+        }
+
+        // 3. 回退查置换表 (TT) 补全合法 ponder 着法（防止 PV 截断/快通道丢失 ponder）
+        search::TTEntry tte{};
+        if (main_searcher_.tt().probe(child.zobrist_key(), tte)) {
+            const Move tt_mv = tte.move();
+            if (is_legal(tt_mv)) {
+                return tt_mv;
+            }
+        }
+
+        // 4. 若开局库已启用，兜底探测开局库
+        if (!prefer_book && options_.own_book && book_.is_loaded()) {
+            const Move book_reply = book_.probe(child, true);
+            if (is_legal(book_reply)) {
+                return book_reply;
+            }
+        }
+
+        return Move::null();
+    }
 
     void ensure_main_worker_started() {
         if (main_worker_.joinable()) return;
@@ -936,7 +1451,7 @@ private:
 
     void cmd_uci() {
         std::lock_guard<std::mutex> lock(io_mutex_);
-        out_ << "id name SparkFish 4.1-dev261128L1\n"
+        out_ << "id name SparkFish-261207L3\n"
             << "id author SparkFish Team\n"
             << "option name UCI_Elo type spin default " << options_.uci_elo << " min 1350 max 3200\n"
             << "option name Hash type spin default " << options_.hash_mb << " min 1 max 262144\n"
@@ -947,8 +1462,11 @@ private:
             << "option name Style type combo default " << options_.style << " var Normal var Aggressive var Solid\n"
             << "option name Contempt type spin default " << options_.contempt << " min -100 max 100\n"
             << "option name Ponder type check default " << (options_.ponder ? "true" : "false") << "\n"
+            << "option name UCI_Chess960 type check default " << (options_.uci_chess960 ? "true" : "false") << "\n"
             << "option name UCI_ShowWDL type check default " << (options_.uci_show_wdl ? "true" : "false") << "\n"
             << "option name Move Overhead type spin default " << options_.move_overhead_ms << " min 0 max 5000\n"
+            << "option name OwnBook type check default " << (options_.own_book ? "true" : "false") << "\n"
+            << "option name BookBestMove type check default " << (options_.book_best_move ? "true" : "false") << "\n"
             << "option name BookPath type string default <empty>\n"
             << "option name EvalFile type string default " << options_.eval_file << "\n"
             << "option name SyzygyPath type string default <empty>\n"
@@ -966,22 +1484,22 @@ private:
             helper->clear_heuristics();
         }
         game_state_history_.clear();
-        (void)root_pos_.set_from_fen(Position::kStartFEN);
+        (void)root_pos_.set_from_fen(Position::kStartFEN, options_.uci_chess960);
     }
 
     void cmd_setoption(std::istringstream& iss) {
         stop_search();
 
         std::string token, name, value;
-        if (!(iss >> token) || token != "name") return;
+        if (!(iss >> token) || to_lower_ascii(token) != "name") return;
 
-        while (iss >> token && token != "value") {
+        while (iss >> token && to_lower_ascii(token) != "value") {
             if (!name.empty()) name += " ";
             name += token;
         }
-        if (token == "value") {
+        if (to_lower_ascii(token) == "value") {
             std::getline(iss, value);
-            const auto first = value.find_first_not_of(' ');
+            const auto first = value.find_first_not_of(" \t");
             if (first != std::string::npos) {
                 value = value.substr(first);
             }
@@ -998,33 +1516,37 @@ private:
             }
         }
 
-        if (name == "UCI_Elo" || name == "Elo") {
+        const std::string lname = to_lower_ascii(name);
+        const std::string lval  = to_lower_ascii(value);
+
+        if (lname == "uci_elo" || lname == "elo") {
             const int elo = std::clamp(std::stoi(value.empty() ? "2650" : value), 1350, 3200);
             options_.uci_elo = elo;
         }
-        else if (name == "Hash") {
+        else if (lname == "hash") {
             const int mb = std::clamp(std::stoi(value.empty() ? "64" : value), 1, 262144);
             options_.hash_mb = static_cast<size_t>(mb);
             main_searcher_.resize_tt_mb(options_.hash_mb);
         }
-        else if (name == "Threads") {
+        else if (lname == "threads") {
             const int t = std::clamp(std::stoi(value.empty() ? "1" : value), 1, 512);
             options_.threads = static_cast<size_t>(t);
             rebuild_helper_threads();
         }
-        else if (name == "NumaPolicy") {
+        else if (lname == "numapolicy") {
             options_.numa_policy = parse_numa_policy(value);
         }
-        else if (name == "MultiPV") {
+        else if (lname == "multipv") {
             const int mpv = std::clamp(std::stoi(value.empty() ? "1" : value), 1, 16);
             options_.multi_pv = static_cast<size_t>(mpv);
         }
-        else if (name == "Style") {
-            options_.style = value;
-            if (value == "Aggressive") {
+        else if (lname == "style") {
+            if (lval == "aggressive") {
+                options_.style = "Aggressive";
                 options_.contempt = 35; // 激进模式：默认和棋罚 35 cp
             }
-            else if (value == "Solid") {
+            else if (lval == "solid") {
+                options_.style = "Solid";
                 options_.contempt = -25; // 稳健模式：默认微劣求和
             }
             else {
@@ -1032,38 +1554,51 @@ private:
                 options_.contempt = 0;   // 正常客观模式
             }
         }
-        else if (name == "Contempt") {
+        else if (lname == "contempt") {
             const int c = std::clamp(std::stoi(value.empty() ? "0" : value), -100, 100);
             options_.contempt = c;
             if (c > 15)       options_.style = "Aggressive";
             else if (c < -5)  options_.style = "Solid";
             else              options_.style = "Normal";
         }
-        else if (name == "Ponder") {
-            options_.ponder = (value == "true" || value == "1");
+        else if (lname == "ponder") {
+            options_.ponder = parse_bool_option(value);
         }
-        else if (name == "UCI_ShowWDL") {
-            options_.uci_show_wdl = (value == "true" || value == "1");
+        else if (lname == "uci_chess960") {
+            options_.uci_chess960 = parse_bool_option(value);
+            root_pos_.set_chess960(options_.uci_chess960);
         }
-        else if (name == "Move Overhead" || name == "MoveOverhead") {
+        else if (lname == "uci_showwdl") {
+            options_.uci_show_wdl = parse_bool_option(value);
+        }
+        else if (lname == "move overhead" || lname == "moveoverhead") {
             const int64_t ov = std::clamp<int64_t>(std::stoll(value.empty() ? "200" : value), 0LL, 5000LL);
             options_.move_overhead_ms = ov;
         }
-        else if (name == "BookPath") {
-            options_.book_path = value;
-            if (value.empty() || value == "<empty>") {
+        else if (lname == "ownbook") {
+            options_.own_book = parse_bool_option(value);
+        }
+        else if (lname == "bookbestmove" || lname == "bestbookmove") {
+            options_.book_best_move = parse_bool_option(value);
+        }
+        else if (lname == "bookpath" || lname == "bookfile" || lname == "book") {
+            if (value.empty() || lval == "<empty>") {
                 book_.clear();
+                options_.book_path = "<empty>";
             }
             else {
-                const bool ok = book_.load(value);
+                const bool ok = book_.load(value, get_executable_directory());
+                if (ok) {
+                    options_.book_path = value;
+                }
                 std::lock_guard<std::mutex> lock(io_mutex_);
                 out_ << "info string Polyglot book \"" << value << "\" "
                     << (ok ? ("loaded (" + std::to_string(book_.size()) + " entries)") : "failed to load")
                     << "\n" << std::flush;
             }
         }
-        else if (name == "SyzygyPath") {
-            options_.syzygy_path = value.empty() ? "<empty>" : value;
+        else if (lname == "syzygypath") {
+            options_.syzygy_path = (value.empty() || lval == "<empty>") ? "<empty>" : value;
             if (options_.syzygy_path == "<empty>") {
                 tb_free();
             }
@@ -1074,17 +1609,17 @@ private:
                     << (ok ? "ok" : "empty/failed") << ")\n" << std::flush;
             }
         }
-        else if (name == "SyzygyProbeDepth") {
+        else if (lname == "syzygyprobedepth") {
             options_.syzygy_probe_depth = std::clamp(std::stoi(value.empty() ? "1" : value), 1, 100);
         }
-        else if (name == "Syzygy50MoveRule") {
-            options_.syzygy_50_move_rule = (value == "true" || value == "1");
+        else if (lname == "syzygy50moverule") {
+            options_.syzygy_50_move_rule = parse_bool_option(value);
         }
-        else if (name == "SyzygyProbeLimit") {
+        else if (lname == "syzygyprobelimit") {
             options_.syzygy_probe_limit = std::clamp(std::stoi(value.empty() ? "7" : value), 0, 7);
         }
-        else if (name == "EvalFile") {
-            if (value.empty() || value == "<empty>" || value == "<embedded>") {
+        else if (lname == "evalfile") {
+            if (value.empty() || lval == "<empty>" || lval == "<embedded>") {
                 const bool ok = shared_evaluator_->load_embedded_network();
                 if (ok) options_.eval_file = "<embedded>";
                 std::lock_guard<std::mutex> lock(io_mutex_);
@@ -1135,21 +1670,23 @@ private:
                             total_nodes_ptr = raw_w->helper_total_nodes;
                             raw_w->has_job = false;
                         }
-                        if (!fast_stop_.load(std::memory_order_acquire)) {
+                        if (!search_ctrl_.uci_stop.load(std::memory_order_acquire) &&
+                            !search_ctrl_.helpers_stop.load(std::memory_order_acquire))
+                        {
                             if (!numa_applied) {
                                 apply_thread_numa_policy(idx + 1, options_.threads, options_.numa_policy);
                                 numa_applied = true;
                             }
                             search::SearchLimits worker_limits{};
                             worker_limits.max_depth = std::min(search::kMaxPly - 2, max_depth + static_cast<int>(idx & 1U));
-                            worker_limits.is_ponder = in_ponder_.load(std::memory_order_acquire);
                             worker_limits.hard_time_ms = alloc.hard_time_ms;
                             worker_limits.contempt = options_.contempt;
                             worker_limits.thread_id = static_cast<int>(idx + 1);
                             worker_limits.syzygy_probe_depth = options_.syzygy_probe_depth;
                             worker_limits.syzygy_50_move_rule = options_.syzygy_50_move_rule;
                             worker_limits.syzygy_probe_limit = options_.syzygy_probe_limit;
-                            const auto st = helper_searchers_[idx]->search_position(pos, worker_limits, nullptr, false);
+                            const auto st = helper_searchers_[idx]->search_position(
+                                pos, worker_limits, nullptr, false, &search_ctrl_);
                             if (total_nodes_ptr) {
                                 total_nodes_ptr->fetch_add(st.nodes, std::memory_order_relaxed);
                             }
@@ -1174,7 +1711,7 @@ private:
 
         Position new_pos;
         if (token == "startpos") {
-            (void)new_pos.set_from_fen(Position::kStartFEN);
+            (void)new_pos.set_from_fen(Position::kStartFEN, options_.uci_chess960);
             iss >> token; // 可能是 "moves"
         } else if (token == "fen") {
             std::string fen;
@@ -1182,7 +1719,7 @@ private:
                 if (!fen.empty()) fen += " ";
                 fen += token;
             }
-            if (!new_pos.set_from_fen(fen)) {
+            if (!new_pos.set_from_fen(fen, options_.uci_chess960)) {
                 return;
             }
         } else {
@@ -1199,10 +1736,20 @@ private:
                 MoveList legal;
                 generate_legal_moves(new_pos, legal);
                 Move matched = Move::null();
+                const bool is_960 = new_pos.is_chess960();
                 for (Move m : legal) {
-                    if (m.to_uci() == move_str) {
+                    if (m.to_uci(is_960) == move_str) {
                         matched = m;
                         break;
+                    }
+                }
+                // 兼容部分 GUI 在标准/960 切换边界发来的另一种易位记法
+                if (matched.is_none()) {
+                    for (Move m : legal) {
+                        if (m.is_castling() && m.to_uci(!is_960) == move_str) {
+                            matched = m;
+                            break;
+                        }
                     }
                 }
                 if (matched.is_none()) break;
@@ -1230,7 +1777,7 @@ private:
                     uint64_t total = 0ULL;
                     std::lock_guard<std::mutex> lock(io_mutex_);
                     for (const auto& e : entries) {
-                        out_ << e.move.to_uci() << ": " << e.nodes << "\n";
+                        out_ << e.move.to_uci(p_pos.is_chess960()) << ": " << e.nodes << "\n";
                         total += e.nodes;
                     }
                     const auto ms = std::max<int64_t>(1,
@@ -1254,25 +1801,22 @@ private:
             else if (token == "ponder")   go.ponder   = true;
         }
 
-        // 1. 若非后台 Ponder 且非 Infinite，优先探测 Polyglot 开局库 (.bin)
-        if (!go.ponder && !go.infinite && book_.is_loaded()) {
-            const Move book_move = book_.probe(root_pos_);
-            if (!book_move.is_none()) {
-                std::lock_guard<std::mutex> lock(io_mutex_);
-                out_ << "info depth 1 seldepth 1 multipv 1 score cp 0 nodes 1 nps 1000 time 0 pv "
-                     << book_move.to_uci() << "\n"
-                     << "bestmove " << book_move.to_uci() << "\n" << std::flush;
-                return;
-            }
-        }
-
         const TimeAllocation alloc = compute_time_allocation(
-            go, root_pos_.side_to_move(), root_pos_.fullmove_number(), options_.move_overhead_ms);
+            go, root_pos_.side_to_move(), root_pos_.fullmove_number(),
+            options_.move_overhead_ms, options_.ponder);
 
-        ponder_soft_ms_.store(alloc.soft_time_ms, std::memory_order_relaxed);
-        ponder_hard_ms_.store(alloc.hard_time_ms, std::memory_order_relaxed);
-        fast_stop_.store(false, std::memory_order_release);
-        in_ponder_.store(go.ponder, std::memory_order_release);
+        // 在唤醒工作线程之前一次性初始化共享 SearchControl，杜绝 stop / ponderhit 丢失竞态
+        const int64_t now_ms = search::SearchControl::now_ms();
+        {
+            std::lock_guard<std::mutex> plk(ponder_mtx_);
+            search_ctrl_.uci_stop.store(false, std::memory_order_relaxed);
+            search_ctrl_.helpers_stop.store(false, std::memory_order_relaxed);
+            search_ctrl_.ponder.store(go.ponder, std::memory_order_relaxed);
+            search_ctrl_.search_start_ms.store(now_ms, std::memory_order_relaxed);
+            search_ctrl_.ponderhit_epoch_ms.store(0, std::memory_order_relaxed);
+            search_ctrl_.soft_time_ms.store(alloc.soft_time_ms, std::memory_order_relaxed);
+            search_ctrl_.hard_time_ms.store(alloc.hard_time_ms, std::memory_order_release);
+        }
         searching_.store(true, std::memory_order_relaxed);
 
         const Position search_pos = root_pos_;
@@ -1288,19 +1832,31 @@ private:
     }
 
     void cmd_ponderhit() {
-        // 对手走出预期走法，将后台思考转为正常限时搜索并立即更新各搜索器内部时限与时钟基准！
-        in_ponder_.store(false, std::memory_order_release);
-        const int64_t soft = ponder_soft_ms_.load(std::memory_order_relaxed);
-        const int64_t hard = ponder_hard_ms_.load(std::memory_order_relaxed);
-        main_searcher_.notify_ponderhit(soft, hard);
-        for (auto& helper : helper_searchers_) {
-            helper->notify_ponderhit(soft, hard);
+        // 对手走出预期走法：仅在确实处于后台思考且未收到 stop 时，无竞态切换为正常限时搜索并唤醒等待线程
+        bool woke = false;
+        {
+            std::lock_guard<std::mutex> plk(ponder_mtx_);
+            if (search_ctrl_.ponder.load(std::memory_order_acquire) &&
+                !search_ctrl_.uci_stop.load(std::memory_order_acquire))
+            {
+                search_ctrl_.ponderhit_epoch_ms.store(search::SearchControl::now_ms(), std::memory_order_release);
+                search_ctrl_.ponder.store(false, std::memory_order_release);
+                woke = true;
+            }
+        }
+        if (woke) {
+            ponder_cv_.notify_all();
         }
     }
 
     void stop_search() {
-        fast_stop_.store(true, std::memory_order_release);
-        in_ponder_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> plk(ponder_mtx_);
+            search_ctrl_.uci_stop.store(true, std::memory_order_release);
+            search_ctrl_.helpers_stop.store(true, std::memory_order_release);
+            search_ctrl_.ponder.store(false, std::memory_order_release);
+        }
+        ponder_cv_.notify_all();
         main_searcher_.request_stop();
         for (auto& helper : helper_searchers_) {
             helper->request_stop();
@@ -1327,12 +1883,24 @@ private:
         generate_legal_moves(pos, legal_root_moves);
 
         auto wait_if_pondering = [&]() {
-            while (in_ponder_.load(std::memory_order_acquire) &&
-                !fast_stop_.load(std::memory_order_acquire))
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::unique_lock<std::mutex> lk(ponder_mtx_);
+            ponder_cv_.wait(lk, [this]() {
+                return !search_ctrl_.ponder.load(std::memory_order_acquire) ||
+                       search_ctrl_.uci_stop.load(std::memory_order_acquire);
+            });
+        };
+
+        const bool is_960 = pos.is_chess960() || options_.uci_chess960;
+
+        auto emit_bestmove = [&](Move best_mv, Move cand_ponder, bool prefer_book = false) {
+            const Move final_ponder = resolve_legal_ponder_move(pos, best_mv, cand_ponder, prefer_book);
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            out_ << "bestmove " << best_mv.to_uci(is_960);
+            if (options_.ponder && !final_ponder.is_none()) {
+                out_ << " ponder " << final_ponder.to_uci(is_960);
             }
-            };
+            out_ << "\n" << std::flush;
+        };
 
         if (legal_root_moves.empty()) {
             wait_if_pondering();
@@ -1342,18 +1910,45 @@ private:
             return;
         }
 
+        // 若在启动搜索前已收到 stop，立即出第一合法步退出，绝不开启无效搜索
+        if (search_ctrl_.uci_stop.load(std::memory_order_acquire)) {
+            emit_bestmove(legal_root_moves[0], Move::null(), false);
+            searching_.store(false, std::memory_order_relaxed);
+            return;
+        }
+
+        // 0. Polyglot 开局库快速查库（仅标准象棋启用；Chess960 自动跳过）
+        if (!go.infinite && !is_960 && options_.own_book && book_.is_loaded()) {
+            const Move book_move = book_.probe(pos, options_.book_best_move);
+            if (!book_move.is_none()) {
+                wait_if_pondering();
+                {
+                    std::lock_guard<std::mutex> lock(io_mutex_);
+                    out_ << "info depth 1 seldepth 1 multipv 1 score cp 0 nodes 1 nps 1000 time 0 pv "
+                         << book_move.to_uci(is_960) << "\n" << std::flush;
+                }
+                emit_bestmove(book_move, Move::null(), true);
+                searching_.store(false, std::memory_order_relaxed);
+                return;
+            }
+        }
+
         // 唯一合法走法闪电早停（Only Move Fast-Path）：在启动辅助线程之前直接处理，彻底杜绝多线程竞态
         if (!go.infinite && legal_root_moves.size() == 1) {
             wait_if_pondering();
-            std::lock_guard<std::mutex> lock(io_mutex_);
-            out_ << "info depth 1 seldepth 1 score cp 0 nodes 1 time 1 pv " << legal_root_moves[0].to_uci() << "\n";
-            out_ << "bestmove " << legal_root_moves[0].to_uci() << "\n" << std::flush;
+            {
+                std::lock_guard<std::mutex> lock(io_mutex_);
+                out_ << "info depth 1 seldepth 1 score cp 0 nodes 1 time 1 pv "
+                     << legal_root_moves[0].to_uci(is_960) << "\n" << std::flush;
+            }
+            emit_bestmove(legal_root_moves[0], Move::null(), false);
             searching_.store(false, std::memory_order_relaxed);
             return;
         }
 
         const size_t multi_pv_count = std::min<size_t>(options_.multi_pv, legal_root_moves.size());
         const int piece_count = pos.occupancy().popcount();
+        const int wdl_material = wdl_material_count(pos);
 
         // Syzygy 根节点 DTZ 秒出通道（在启动辅助线程之前查库，并兼容 go ponder -> ponderhit 秒出）
         const int tb_root_limit = std::min<int>(options_.syzygy_probe_limit, static_cast<int>(TB_LARGEST));
@@ -1418,9 +2013,11 @@ private:
                     tb_line.time_ms = 1;
                     tb_line.root_move = tb_mv;
                     tb_line.pv = { tb_mv };
-                    std::lock_guard<std::mutex> lock(io_mutex_);
-                    out_ << format_uci_info_line(tb_line, options_.uci_show_wdl, piece_count) << "\n"
-                        << "bestmove " << tb_mv.to_uci() << "\n" << std::flush;
+                    {
+                        std::lock_guard<std::mutex> lock(io_mutex_);
+                        out_ << format_uci_info_line(tb_line, options_.uci_show_wdl, wdl_material, is_960) << "\n" << std::flush;
+                    }
+                    emit_bestmove(tb_mv, Move::null(), false);
                     searching_.store(false, std::memory_order_relaxed);
                     return;
                 }
@@ -1456,7 +2053,6 @@ private:
             search::SearchLimits limits{};
             limits.max_depth    = max_depth;
             limits.max_nodes    = go.nodes;
-            limits.is_ponder    = in_ponder_.load(std::memory_order_relaxed);
             limits.soft_time_ms = alloc.soft_time_ms;
             limits.hard_time_ms = alloc.hard_time_ms;
             limits.contempt = options_.contempt;
@@ -1490,23 +2086,31 @@ private:
                 line.pv           = stats.pv_line;
 
                 std::lock_guard<std::mutex> lock(io_mutex_);
-                out_ << format_uci_info_line(line, options_.uci_show_wdl, piece_count) << "\n" << std::flush;
+                out_ << format_uci_info_line(line, options_.uci_show_wdl, wdl_material, is_960) << "\n" << std::flush;
 
             };
 
-            const auto stats = main_searcher_.search_position(pos, limits, on_depth);
+            const auto stats = main_searcher_.search_position(pos, limits, on_depth, true, &search_ctrl_);
             if (!stats.best_move.is_none()) {
                 best_move   = stats.best_move;
                 ponder_move = (stats.pv_line.size() >= 2) ? stats.pv_line[1] : Move::null();
             }
         } else {
-            // 3. MultiPV (2..16) 根节点排除法：对每个合法根走法评估子局面并选出前 K 条主变例
+            // 3. MultiPV (2..16) 根节点排除法：所有根走法共享同一个 SearchControl 时钟与 ponder/stop 状态
             uint64_t cumulative_nodes = 0;
             for (int d = 1; d <= max_depth; ++d) {
+                if (search_ctrl_.uci_stop.load(std::memory_order_acquire)) break;
+
                 std::vector<MultiPvLine> candidates;
                 candidates.reserve(legal_root_moves.size());
+                bool aborted_depth = false;
 
                 for (size_t i = 0; i < legal_root_moves.size(); ++i) {
+                    if (search_ctrl_.uci_stop.load(std::memory_order_acquire)) {
+                        aborted_depth = true;
+                        break;
+                    }
+
                     const Move rm = legal_root_moves[i];
                     Position child_pos = pos;
                     StateInfo st{};
@@ -1514,10 +2118,15 @@ private:
 
                     search::SearchLimits sub_limits{};
                     sub_limits.max_depth    = std::max(1, d - 1);
-                    sub_limits.hard_time_ms = in_ponder_.load(std::memory_order_relaxed) ? 0 : alloc.hard_time_ms;
-                    sub_limits.contempt = options_.contempt; // <--- 加这一行！
+                    sub_limits.hard_time_ms = alloc.hard_time_ms;
+                    sub_limits.contempt     = options_.contempt;
+                    sub_limits.syzygy_probe_depth  = options_.syzygy_probe_depth;
+                    sub_limits.syzygy_50_move_rule = options_.syzygy_50_move_rule;
+                    sub_limits.syzygy_probe_limit  = options_.syzygy_probe_limit;
 
-                    const auto child_stats = main_searcher_.search_position(child_pos, sub_limits);
+                    // 传入 &search_ctrl_，保证各根走法共享全局硬时限与 ponderhit 基准，且不重置时钟（soft_time_ms=0 由外层 MultiPV 控时）
+                    const auto child_stats = main_searcher_.search_position(
+                        child_pos, sub_limits, nullptr, true, &search_ctrl_);
                     cumulative_nodes += child_stats.nodes;
 
                     MultiPvLine line{};
@@ -1531,50 +2140,58 @@ private:
                     }
                     candidates.push_back(std::move(line));
 
-                    if (main_searcher_.is_stopped()) break;
-                }
-
-                std::sort(candidates.begin(), candidates.end(), [](const MultiPvLine& a, const MultiPvLine& b) {
-                    return a.score > b.score;
-                });
-
-                const auto now = std::chrono::steady_clock::now();
-                const int64_t elapsed_ms = std::max<int64_t>(
-                    1,
-                    std::chrono::duration_cast<std::chrono::milliseconds>(now - t_start).count());
-                const uint64_t total_n = cumulative_nodes + helper_total_nodes.load(std::memory_order_relaxed);
-
-                {
-                    std::lock_guard<std::mutex> lock(io_mutex_);
-                    for (size_t k = 0; k < multi_pv_count && k < candidates.size(); ++k) {
-                        candidates[k].multipv_rank = static_cast<int>(k + 1);
-                        candidates[k].nodes        = total_n;
-                        candidates[k].nps          = (total_n * 1000ULL) / static_cast<uint64_t>(elapsed_ms);
-                        candidates[k].hashfull     = main_searcher_.tt().hashfull();
-                        candidates[k].time_ms      = elapsed_ms;
-                        out_ << format_uci_info_line(candidates[k], options_.uci_show_wdl, piece_count) << "\n";
+                    if (main_searcher_.is_stopped()) {
+                        aborted_depth = true;
+                        break;
                     }
-                    out_ << std::flush;
                 }
 
-                if (!candidates.empty()) {
+                if (!candidates.empty() && (!aborted_depth || d == 1)) {
+                    std::sort(candidates.begin(), candidates.end(), [](const MultiPvLine& a, const MultiPvLine& b) {
+                        return a.score > b.score;
+                    });
+
+                    const auto now = std::chrono::steady_clock::now();
+                    const int64_t elapsed_ms = std::max<int64_t>(
+                        1,
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now - t_start).count());
+                    const uint64_t total_n = cumulative_nodes + helper_total_nodes.load(std::memory_order_relaxed);
+
+                    {
+                        std::lock_guard<std::mutex> lock(io_mutex_);
+                        for (size_t k = 0; k < multi_pv_count && k < candidates.size(); ++k) {
+                            candidates[k].multipv_rank = static_cast<int>(k + 1);
+                            candidates[k].nodes        = total_n;
+                            candidates[k].nps          = (total_n * 1000ULL) / static_cast<uint64_t>(elapsed_ms);
+                            candidates[k].hashfull     = main_searcher_.tt().hashfull();
+                            candidates[k].time_ms      = elapsed_ms;
+                            out_ << format_uci_info_line(candidates[k], options_.uci_show_wdl, wdl_material, is_960) << "\n";
+                        }
+                        out_ << std::flush;
+                    }
+
                     best_move   = candidates[0].root_move;
                     ponder_move = (candidates[0].pv.size() >= 2) ? candidates[0].pv[1] : Move::null();
                 }
 
-                if (main_searcher_.is_stopped()) break;
-                if (!in_ponder_.load(std::memory_order_relaxed) &&
-                    alloc.soft_time_ms > 0 &&
-                    elapsed_ms >= alloc.soft_time_ms)
-                {
-                    break;
+                if (aborted_depth || main_searcher_.is_stopped()) break;
+
+                if (!search_ctrl_.ponder.load(std::memory_order_acquire) && alloc.soft_time_ms > 0) {
+                    const int64_t now_ms = search::SearchControl::now_ms();
+                    const int64_t total_elapsed_ms = now_ms - search_ctrl_.search_start_ms.load(std::memory_order_relaxed);
+                    const int64_t ph_epoch = search_ctrl_.ponderhit_epoch_ms.load(std::memory_order_relaxed);
+                    const int64_t own_clock_ms = (ph_epoch > 0) ? (now_ms - ph_epoch) : total_elapsed_ms;
+                    if (total_elapsed_ms >= alloc.soft_time_ms ||
+                        (alloc.hard_time_ms > 0 && own_clock_ms >= std::max<int64_t>(10, alloc.hard_time_ms - 25)))
+                    {
+                        break;
+                    }
                 }
             }
         }
 
-        // 搜索完毕，直接同步辅助线程并出步，严禁任何可能死锁的自旋睡眠
-
-        // 停止并等待所有常驻 Lazy SMP 辅助线程完成本轮搜索（线程保持常驻）
+        // 停止并等待所有常驻 Lazy SMP 辅助线程完成本轮搜索（通过共享 helpers_stop 彻底消除漏停死锁）
+        search_ctrl_.helpers_stop.store(true, std::memory_order_release);
         for (auto& h : helper_searchers_) h->request_stop();
         if (dispatch_helpers) {
             for (auto& hw : helper_pool_) {
@@ -1666,7 +2283,7 @@ private:
                     voted_line.root_move = best_thread->best_move;
                     voted_line.pv = best_thread->pv_line;
                     std::lock_guard<std::mutex> lock(io_mutex_);
-                    out_ << format_uci_info_line(voted_line, options_.uci_show_wdl, piece_count) << "\n" << std::flush;
+                    out_ << format_uci_info_line(voted_line, options_.uci_show_wdl, wdl_material, is_960) << "\n" << std::flush;
                 }
             }
         }
@@ -1674,15 +2291,8 @@ private:
         // 若仍在后台思考（例如已算穿杀棋或搜满最大深度），必须等待 ponderhit 或 stop 后再吐 bestmove，严禁抢跑违规
         wait_if_pondering();
 
-        // 输出最终 bestmove <move> [ponder <move>]
-        {
-            std::lock_guard<std::mutex> lock(io_mutex_);
-            out_ << "bestmove " << best_move.to_uci();
-            if (options_.ponder && !ponder_move.is_none()) {
-                out_ << " ponder " << ponder_move.to_uci();
-            }
-            out_ << "\n" << std::flush;
-        }
+        // 输出最终 bestmove <move> [ponder <move>]（经过合法性校验与 TT/开局库回退补全）
+        emit_bestmove(best_move, ponder_move, false);
 
         searching_.store(false, std::memory_order_relaxed);
     }

@@ -1,0 +1,43 @@
+name: Build SparkFish 4.1 Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      nnue_url:
+        description: "Direct download URL for SparkfishV4.nnue (69,278,980 bytes)"
+        required: false
+        default: "https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v5/SparkfishV4.nnue"
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Download SparkfishV4.nnue
+        run: |
+          URL="${{ inputs.nnue_url || 'https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v5/SparkfishV4.nnue' }}"
+          curl -fL -o SparkfishV4.nnue "$URL"
+          ls -lh SparkfishV4.nnue
+
+      - name: Build Linux x86_64 binaries (Embedded NNUE + Syzygy)
+        run: |
+          make avx2-bmi2 STATIC=1 EVALFILE=SparkfishV4.nnue
+          make avx2      STATIC=1 EVALFILE=SparkfishV4.nnue
+          make avx512    STATIC=1 EVALFILE=SparkfishV4.nnue
+          make sse41     STATIC=1 EVALFILE=SparkfishV4.nnue
+          ls -lh sparkfish-4.1-linux-*
+
+      - name: Verify embedded NNUE, self-test, and OpenBench bench (without external .nnue)
+        run: |
+          rm -f SparkfishV4.nnue
+          printf "uci\nisready\nquit\n" | ./sparkfish-4.1-linux-avx2 | grep -E "SparkFish|NNUE|readyok"
+          ./sparkfish-4.1-linux-avx2 --self-test
+          ./sparkfish-4.1-linux-avx2 bench
+
+      - name: Upload Linux binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: SparkFish-4.1-Linux
+          path: sparkfish-4.1-linux-*

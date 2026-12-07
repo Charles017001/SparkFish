@@ -3,7 +3,7 @@
  * @brief Sparkfish C++20 Chess Engine - Stage 1: Core Types, Bitboard, 16-bit Move,
  *        45,056-Dim HalfKAv2 NNUE Indexing, StateInfo & Make/Undo Position Core.
  * @standard C++20 (-std=c++20 / /std:c++20)
- * @license MIT (100% Original Architecture designed for HalfKAv2 512x2 NNUE)
+ * @license GNU Affero General Public License v3.0 (AGPL-3.0)
  */
 
 #pragma once
@@ -95,14 +95,24 @@ enum class Piece : uint8_t {
     return static_cast<Piece>(static_cast<uint8_t>(c) * 6U + static_cast<uint8_t>(pt));
 }
 
+inline constexpr std::array<Color, 13> kPieceColorTable = {
+    Color::White, Color::White, Color::White, Color::White, Color::White, Color::White,
+    Color::Black, Color::Black, Color::Black, Color::Black, Color::Black, Color::Black,
+    Color::None
+};
+
+inline constexpr std::array<PieceType, 13> kPieceTypeTable = {
+    PieceType::Pawn, PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen, PieceType::King,
+    PieceType::Pawn, PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen, PieceType::King,
+    PieceType::None
+};
+
 [[nodiscard]] constexpr Color piece_color(Piece p) noexcept {
-    if (p == Piece::None) return Color::None;
-    return (static_cast<uint8_t>(p) < 6U) ? Color::White : Color::Black;
+    return kPieceColorTable[static_cast<size_t>(p)];
 }
 
 [[nodiscard]] constexpr PieceType piece_type(Piece p) noexcept {
-    if (p == Piece::None) return PieceType::None;
-    return static_cast<PieceType>(static_cast<uint8_t>(p) % 6U);
+    return kPieceTypeTable[static_cast<size_t>(p)];
 }
 
 [[nodiscard]] constexpr char piece_to_char(Piece p) noexcept {
@@ -452,9 +462,17 @@ struct Move {
         return static_cast<PieceType>(((static_cast<uint8_t>(flags()) & 0b0011U) + 1U));
     }
 
-    [[nodiscard]] inline std::string to_uci() const {
+    [[nodiscard]] inline std::string to_uci(bool chess960 = false) const {
         if (is_none()) return "0000";
-        std::string s = square_to_string(from_sq()) + square_to_string(to_sq());
+        const Square from = from_sq();
+        Square to = to_sq();
+        if (!chess960 && is_castling()) {
+            const bool is_white = (rank_of(from) == 0U);
+            to = (flags() == MoveFlag::KingCastle)
+                ? (is_white ? Square::g1 : Square::g8)
+                : (is_white ? Square::c1 : Square::c8);
+        }
+        std::string s = square_to_string(from) + square_to_string(to);
         if (is_promotion()) {
             constexpr char kPromoChars[] = {' ', 'n', 'b', 'r', 'q'};
             s.push_back(kPromoChars[static_cast<uint8_t>(promotion_type())]);
@@ -570,13 +588,15 @@ namespace nnue {
         return state_block * kNumKingBuckets + kb;
     }
 
+    inline constexpr std::array<std::array<int, 12>, 2> kHalfKAv2PlaneTable = {{
+        // perspective == White: own(W)=0,2,4,6,8,10  enemy(B)=1,3,5,7,9,10
+        { 0, 2, 4, 6, 8, 10,  1, 3, 5, 7, 9, 10 },
+        // perspective == Black: enemy(W)=1,3,5,7,9,10  own(B)=0,2,4,6,8,10
+        { 1, 3, 5, 7, 9, 10,  0, 2, 4, 6, 8, 10 }
+    }};
+
     [[nodiscard]] constexpr int halfkav2_plane(Color perspective, Piece p) noexcept {
-        const PieceType type = piece_type(p);
-        const Color     color = piece_color(p);
-        if (type == PieceType::King) {
-            return 10; // 己方王和敌方王均映射到平面 10
-        }
-        return static_cast<int>(type) * 2 + (color != perspective ? 1 : 0);
+        return kHalfKAv2PlaneTable[static_cast<size_t>(perspective)][static_cast<size_t>(p)];
     }
 
     [[nodiscard]] constexpr int k32h3_index(Color perspective, Square king_sq, int bucket, Piece p, Square sq) noexcept {
@@ -585,7 +605,7 @@ namespace nnue {
 
         const int norm_sq = k32h3_orient_sq(perspective, sq, king_sq);
         const int p_idx = halfkav2_plane(perspective, p);
-        const int idx = norm_sq + p_idx * 64 + bucket * kBucketStride;
+        const int idx = norm_sq + (p_idx << 6) + bucket * kBucketStride;
 
         assert(idx >= 0 && idx < kK32H3Dims);
         return idx;
@@ -598,11 +618,13 @@ namespace nnue {
 // ============================================================================
 
 struct StateInfo {
-    CastlingRights castling       = CastlingRights::None;
-    Square         ep_square      = Square::None;
-    uint16_t       halfmove_clock = 0;
-    Piece          captured_piece = Piece::None;
-    uint64_t       zobrist_key    = 0ULL;
+    CastlingRights castling        = CastlingRights::None;
+    Square         ep_square       = Square::None;
+    uint16_t       halfmove_clock  = 0;
+    Piece          captured_piece  = Piece::None;
+    uint64_t       zobrist_key     = 0ULL;
+    uint64_t       pawn_key        = 0ULL;
+    uint64_t       non_pawn_key[2] = { 0ULL, 0ULL };
 };
 
 // ============================================================================
@@ -618,6 +640,10 @@ public:
         clear();
     }
 
+    static constexpr size_t castling_index(Color c, bool kingside) noexcept {
+        return (c == Color::White ? 0U : 2U) + (kingside ? 0U : 1U);
+    }
+
     // 重置为空棋盘（注意：空棋盘默认带 castling_[0] 的 Zobrist 基准值，使得任意时刻 zobrist_key_ == compute_zobrist_from_scratch()）
     void clear() noexcept {
         piece_bbs_.fill(Bitboard(0ULL));
@@ -625,6 +651,10 @@ public:
         mailbox_.fill(Piece::None);
         side_to_move_ = Color::White;
         castling_     = CastlingRights::None;
+        chess960_     = false;
+        castling_rook_sq_.fill(Square::None);
+        castling_path_.fill(Bitboard(0ULL));
+        castling_mask_.fill(0x0FU);
         ep_square_    = Square::None;
         halfmove_clk_ = 0;
         fullmove_num_ = 1;
@@ -634,11 +664,12 @@ public:
         history_size_ = 0;
     }
 
-    // 解析标准 FEN 字符串，成功返回 true，失败返回 false 并保持原局面不变
-    [[nodiscard]] bool set_from_fen(std::string_view fen_str) {
+    // 解析标准 FEN / X-FEN / Shredder-FEN 字符串，成功返回 true，失败返回 false 并保持原局面不变
+    [[nodiscard]] bool set_from_fen(std::string_view fen_str, bool is_chess960 = false) {
         Position temp;
         // 将 zobrist_key_ 置零，解析完棋子、走子方、易位权、过路兵后一次性精确异或，杜绝重复异或 kKeys.castling[0]
         temp.zobrist_key_ = 0ULL;
+        temp.chess960_ = is_chess960;
 
         std::string fen_copy(fen_str);
         std::istringstream iss(fen_copy);
@@ -678,16 +709,113 @@ public:
             return false;
         }
 
-        // 3. 解析王车易位权（仅异或一次最终解析出的 castling_ 掩码）
+        // 3. 解析王车易位权（兼容标准 FEN、X-FEN 的 KQkq 与 Shredder-FEN 的 A-H / a-h）
         temp.castling_ = CastlingRights::None;
+        temp.castling_rook_sq_.fill(Square::None);
+        temp.castling_path_.fill(Bitboard(0ULL));
+        temp.castling_mask_.fill(0x0FU);
+
+        auto register_castling_right = [&](Color c, bool kingside, Square ksq, Square rsq) noexcept {
+            const size_t idx = castling_index(c, kingside);
+            const CastlingRights flag = (c == Color::White)
+                ? (kingside ? CastlingRights::WhiteKingside : CastlingRights::WhiteQueenside)
+                : (kingside ? CastlingRights::BlackKingside : CastlingRights::BlackQueenside);
+            const CastlingRights both = (c == Color::White) ? CastlingRights::WhiteBoth : CastlingRights::BlackBoth;
+            const uint8_t r_rank = (c == Color::White) ? 0U : 7U;
+            const Square k_to = kingside
+                ? (c == Color::White ? Square::g1 : Square::g8)
+                : (c == Color::White ? Square::c1 : Square::c8);
+            const Square r_to = kingside
+                ? (c == Color::White ? Square::f1 : Square::f8)
+                : (c == Color::White ? Square::d1 : Square::d8);
+
+            temp.castling_ |= flag;
+            temp.castling_rook_sq_[idx] = rsq;
+            temp.castling_mask_[sq_index(ksq)] &= static_cast<uint8_t>(~static_cast<uint8_t>(both));
+            temp.castling_mask_[sq_index(rsq)] &= static_cast<uint8_t>(~static_cast<uint8_t>(flag));
+
+            Bitboard path(0ULL);
+            const uint8_t kf0 = std::min(file_of(ksq), file_of(k_to));
+            const uint8_t kf1 = std::max(file_of(ksq), file_of(k_to));
+            for (uint8_t f = kf0; f <= kf1; ++f) path.set(make_square(f, r_rank));
+            const uint8_t rf0 = std::min(file_of(rsq), file_of(r_to));
+            const uint8_t rf1 = std::max(file_of(rsq), file_of(r_to));
+            for (uint8_t f = rf0; f <= rf1; ++f) path.set(make_square(f, r_rank));
+            path.clear(ksq);
+            path.clear(rsq);
+            temp.castling_path_[idx] = path;
+
+            const Square std_ksq = (c == Color::White) ? Square::e1 : Square::e8;
+            const Square std_rsq = kingside
+                ? (c == Color::White ? Square::h1 : Square::h8)
+                : (c == Color::White ? Square::a1 : Square::a8);
+            if (ksq != std_ksq || rsq != std_rsq) {
+                temp.chess960_ = true;
+            }
+        };
+
+        auto find_outer_rook = [&](Color c, Square ksq, bool kingside) noexcept -> Square {
+            const uint8_t r_rank = (c == Color::White) ? 0U : 7U;
+            const Piece target_rook = make_piece(c, PieceType::Rook);
+            if (kingside) {
+                for (int f = 7; f > static_cast<int>(file_of(ksq)); --f) {
+                    const Square s = make_square(static_cast<uint8_t>(f), r_rank);
+                    if (temp.piece_on(s) == target_rook) return s;
+                }
+            } else {
+                for (int f = 0; f < static_cast<int>(file_of(ksq)); ++f) {
+                    const Square s = make_square(static_cast<uint8_t>(f), r_rank);
+                    if (temp.piece_on(s) == target_rook) return s;
+                }
+            }
+            return Square::None;
+        };
+
+        const Square w_ksq = temp.pieces(Color::White, PieceType::King).any()
+            ? temp.pieces(Color::White, PieceType::King).lsb()
+            : Square::None;
+        const Square b_ksq = temp.pieces(Color::Black, PieceType::King).any()
+            ? temp.pieces(Color::Black, PieceType::King).lsb()
+            : Square::None;
+
         if (castle_part != "-") {
             for (char ch : castle_part) {
-                switch (ch) {
-                    case 'K': temp.castling_ |= CastlingRights::WhiteKingside;  break;
-                    case 'Q': temp.castling_ |= CastlingRights::WhiteQueenside; break;
-                    case 'k': temp.castling_ |= CastlingRights::BlackKingside;  break;
-                    case 'q': temp.castling_ |= CastlingRights::BlackQueenside; break;
-                    default: return false;
+                if (ch == 'K') {
+                    if (w_ksq != Square::None && rank_of(w_ksq) == 0U) {
+                        const Square rsq = find_outer_rook(Color::White, w_ksq, true);
+                        if (rsq != Square::None) register_castling_right(Color::White, true, w_ksq, rsq);
+                    }
+                } else if (ch == 'Q') {
+                    if (w_ksq != Square::None && rank_of(w_ksq) == 0U) {
+                        const Square rsq = find_outer_rook(Color::White, w_ksq, false);
+                        if (rsq != Square::None) register_castling_right(Color::White, false, w_ksq, rsq);
+                    }
+                } else if (ch == 'k') {
+                    if (b_ksq != Square::None && rank_of(b_ksq) == 7U) {
+                        const Square rsq = find_outer_rook(Color::Black, b_ksq, true);
+                        if (rsq != Square::None) register_castling_right(Color::Black, true, b_ksq, rsq);
+                    }
+                } else if (ch == 'q') {
+                    if (b_ksq != Square::None && rank_of(b_ksq) == 7U) {
+                        const Square rsq = find_outer_rook(Color::Black, b_ksq, false);
+                        if (rsq != Square::None) register_castling_right(Color::Black, false, b_ksq, rsq);
+                    }
+                } else if (ch >= 'A' && ch <= 'H') {
+                    const Square rsq = make_square(static_cast<uint8_t>(ch - 'A'), 0U);
+                    if (w_ksq != Square::None && rank_of(w_ksq) == 0U &&
+                        temp.piece_on(rsq) == Piece::WhiteRook && rsq != w_ksq)
+                    {
+                        register_castling_right(Color::White, file_of(rsq) > file_of(w_ksq), w_ksq, rsq);
+                    }
+                } else if (ch >= 'a' && ch <= 'h') {
+                    const Square rsq = make_square(static_cast<uint8_t>(ch - 'a'), 7U);
+                    if (b_ksq != Square::None && rank_of(b_ksq) == 7U &&
+                        temp.piece_on(rsq) == Piece::BlackRook && rsq != b_ksq)
+                    {
+                        register_castling_right(Color::Black, file_of(rsq) > file_of(b_ksq), b_ksq, rsq);
+                    }
+                } else {
+                    return false;
                 }
             }
         }
@@ -742,6 +870,15 @@ public:
 
         if (castling_ == CastlingRights::None) {
             oss << '-';
+        } else if (chess960_) {
+            if ((castling_ & CastlingRights::WhiteKingside)  != CastlingRights::None)
+                oss << static_cast<char>('A' + file_of(castling_rook_sq_[0]));
+            if ((castling_ & CastlingRights::WhiteQueenside) != CastlingRights::None)
+                oss << static_cast<char>('A' + file_of(castling_rook_sq_[1]));
+            if ((castling_ & CastlingRights::BlackKingside)  != CastlingRights::None)
+                oss << static_cast<char>('a' + file_of(castling_rook_sq_[2]));
+            if ((castling_ & CastlingRights::BlackQueenside) != CastlingRights::None)
+                oss << static_cast<char>('a' + file_of(castling_rook_sq_[3]));
         } else {
             if ((castling_ & CastlingRights::WhiteKingside)  != CastlingRights::None) oss << 'K';
             if ((castling_ & CastlingRights::WhiteQueenside) != CastlingRights::None) oss << 'Q';
@@ -793,15 +930,62 @@ public:
         }
     }
 
+    // 单次异或合并移动棋子并增量更新位棋盘与 Zobrist（替代 remove_piece + put_piece 两次开销）
+    constexpr void move_piece(Square from, Square to, Piece p) noexcept {
+        assert(p != Piece::None && sq_index(from) < 64U && sq_index(to) < 64U);
+        const auto p_idx = static_cast<size_t>(p);
+        const auto c_idx = static_cast<size_t>(piece_color(p));
+        const Bitboard from_to = Bitboard::from_square(from) | Bitboard::from_square(to);
+        piece_bbs_[p_idx] ^= from_to;
+        color_bbs_[c_idx] ^= from_to;
+        mailbox_[sq_index(from)] = Piece::None;
+        mailbox_[sq_index(to)]   = p;
+        const uint64_t delta_key = zobrist::kKeys.piece_sq[p_idx][sq_index(from)] ^
+                                   zobrist::kKeys.piece_sq[p_idx][sq_index(to)];
+        zobrist_key_ ^= delta_key;
+        if (piece_type(p) == PieceType::Pawn) {
+            pawn_key_ ^= delta_key;
+        } else {
+            non_pawn_key_[c_idx] ^= delta_key;
+        }
+    }
+
+    // 仅供 undo_move 使用的纯位棋盘还原操作（零 Zobrist 查表、零分支，所有哈希键由 StateInfo 一次恢复）
+    constexpr void put_piece_no_hash(Piece p, Square s) noexcept {
+        const auto p_idx = static_cast<size_t>(p);
+        const auto c_idx = static_cast<size_t>(piece_color(p));
+        piece_bbs_[p_idx].set(s);
+        color_bbs_[c_idx].set(s);
+        mailbox_[sq_index(s)] = p;
+    }
+
+    constexpr void remove_piece_no_hash(Piece p, Square s) noexcept {
+        const auto p_idx = static_cast<size_t>(p);
+        const auto c_idx = static_cast<size_t>(piece_color(p));
+        piece_bbs_[p_idx].clear(s);
+        color_bbs_[c_idx].clear(s);
+        mailbox_[sq_index(s)] = Piece::None;
+    }
+
+    constexpr void move_piece_no_hash(Square from, Square to, Piece p) noexcept {
+        const auto p_idx = static_cast<size_t>(p);
+        const auto c_idx = static_cast<size_t>(piece_color(p));
+        const Bitboard from_to = Bitboard::from_square(from) | Bitboard::from_square(to);
+        piece_bbs_[p_idx] ^= from_to;
+        color_bbs_[c_idx] ^= from_to;
+        mailbox_[sq_index(from)] = Piece::None;
+        mailbox_[sq_index(to)]   = p;
+    }
+
     // 高效执行走子 make_move(Move, StateInfo&)：保存不可逆状态至 st 并增量更新位棋盘与 Zobrist
     
     // 原生空步走子与撤销 (支持零开销 Null Move Pruning，杜绝 dummy_move == 0 伪空步崩溃)
     void make_null_move(StateInfo& st) noexcept {
-        st.castling       = castling_;
-        st.ep_square      = ep_square_;
-        st.halfmove_clock = halfmove_clk_;
-        st.captured_piece = Piece::None;
-        st.zobrist_key = zobrist_key_;
+        st.castling        = castling_;
+        st.ep_square       = ep_square_;
+        st.halfmove_clock  = halfmove_clk_;
+        st.captured_piece  = Piece::None;
+        st.zobrist_key     = zobrist_key_;
         if (history_size_ < kMaxHistory) {
             history_keys_[history_size_] = zobrist_key_;
         }
@@ -831,12 +1015,15 @@ public:
     void make_move(Move m, StateInfo& st) {
         assert(!m.is_none());
 
-        // 1. 保存当前不可逆状态到 StateInfo
-        st.castling       = castling_;
-        st.ep_square      = ep_square_;
-        st.halfmove_clock = halfmove_clk_;
-        st.captured_piece = Piece::None;
-        st.zobrist_key = zobrist_key_;
+        // 1. 保存当前不可逆状态与全部哈希键到 StateInfo
+        st.castling        = castling_;
+        st.ep_square       = ep_square_;
+        st.halfmove_clock  = halfmove_clk_;
+        st.captured_piece  = Piece::None;
+        st.zobrist_key     = zobrist_key_;
+        st.pawn_key        = pawn_key_;
+        st.non_pawn_key[0] = non_pawn_key_[0];
+        st.non_pawn_key[1] = non_pawn_key_[1];
 
         if (history_size_ < kMaxHistory) {
             history_keys_[history_size_] = zobrist_key_;
@@ -882,25 +1069,27 @@ public:
             remove_piece(to);
         }
 
-        // 5. 移动己方棋子（含升变处理）
-        remove_piece(from);
-        if (m.is_promotion()) {
+        // 5. 移动己方棋子（易位统一采用 King-captures-Rook 编码：先双移出再双放回，严格兼容 960 原地/互换边界）
+        if (fl == MoveFlag::KingCastle || fl == MoveFlag::QueenCastle) {
+            const bool ks = (fl == MoveFlag::KingCastle);
+            const Square k_to = ks
+                ? (us == Color::White ? Square::g1 : Square::g8)
+                : (us == Color::White ? Square::c1 : Square::c8);
+            const Square r_to = ks
+                ? (us == Color::White ? Square::f1 : Square::f8)
+                : (us == Color::White ? Square::d1 : Square::d8);
+            const Square r_from = to;
+            const Piece rook = make_piece(us, PieceType::Rook);
+            assert(piece_type(moved) == PieceType::King && piece_on(r_from) == rook);
+            remove_piece(from);
+            remove_piece(r_from);
+            put_piece(moved, k_to);
+            put_piece(rook, r_to);
+        } else if (m.is_promotion()) {
+            remove_piece(from);
             put_piece(make_piece(us, m.promotion_type()), to);
         } else {
-            put_piece(moved, to);
-        }
-
-        // 6. 处理王车易位时的车移动
-        if (fl == MoveFlag::KingCastle) {
-            const Square r_from = (us == Color::White) ? Square::h1 : Square::h8;
-            const Square r_to   = (us == Color::White) ? Square::f1 : Square::f8;
-            remove_piece(r_from);
-            put_piece(make_piece(us, PieceType::Rook), r_to);
-        } else if (fl == MoveFlag::QueenCastle) {
-            const Square r_from = (us == Color::White) ? Square::a1 : Square::a8;
-            const Square r_to   = (us == Color::White) ? Square::d1 : Square::d8;
-            remove_piece(r_from);
-            put_piece(make_piece(us, PieceType::Rook), r_to);
+            move_piece(from, to, moved);
         }
 
         // 7. 处理双步兵推进产生的过路兵目标格
@@ -911,22 +1100,16 @@ public:
             zobrist_key_ ^= zobrist::kKeys.ep_file[file_of(ep_square_)];
         }
 
-        // 8. 更新易位权并增量更新 Zobrist（64 字节常量表零分支掩码）
-        static constexpr std::array<uint8_t, 64> kCastlingMask = []() consteval {
-            std::array<uint8_t, 64> m{};
-            m.fill(0x0FU);
-            m[sq_index(Square::e1)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::WhiteBoth));
-            m[sq_index(Square::a1)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::WhiteQueenside));
-            m[sq_index(Square::h1)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::WhiteKingside));
-            m[sq_index(Square::e8)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::BlackBoth));
-            m[sq_index(Square::a8)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::BlackQueenside));
-            m[sq_index(Square::h8)] &= static_cast<uint8_t>(~static_cast<uint8_t>(CastlingRights::BlackKingside));
-            return m;
-        }();
-        zobrist_key_ ^= zobrist::kKeys.castling[static_cast<uint8_t>(castling_)];
-        castling_ = static_cast<CastlingRights>(
-            static_cast<uint8_t>(castling_) & kCastlingMask[sq_index(from)] & kCastlingMask[sq_index(to)]);
-        zobrist_key_ ^= zobrist::kKeys.castling[static_cast<uint8_t>(castling_)];
+        // 8. 更新易位权并增量更新 Zobrist（无易位权时零访存跳过，保持与标准模式同等甚至更优的缓存局部性）
+        if (castling_ != CastlingRights::None) {
+            const CastlingRights new_cr = static_cast<CastlingRights>(
+                static_cast<uint8_t>(castling_) & castling_mask_[sq_index(from)] & castling_mask_[sq_index(to)]);
+            if (new_cr != castling_) {
+                zobrist_key_ ^= zobrist::kKeys.castling[static_cast<uint8_t>(castling_)] ^
+                                zobrist::kKeys.castling[static_cast<uint8_t>(new_cr)];
+                castling_ = new_cr;
+            }
+        }
 
         // 9. 切换走子方
         side_to_move_ = them;
@@ -935,7 +1118,7 @@ public:
         assert(zobrist_key_ == compute_zobrist_from_scratch());
     }
 
-    // 高效悔棋 undo_move(Move, const StateInfo&)：精确回滚棋盘与不可逆状态，为 Perft 与 Alpha-Beta 搜索提供支撑
+    // 高效悔棋 undo_move(Move, const StateInfo&)：零哈希查表，直接从 StateInfo 恢复全部哈希键
     void undo_move(Move m, const StateInfo& st) noexcept {
         assert(!m.is_none());
 
@@ -951,44 +1134,52 @@ public:
         const Square   to   = m.to_sq();
         const MoveFlag fl   = m.flags();
 
-        // 2. 若是王车易位，先把车退回原位
-        if (fl == MoveFlag::KingCastle) {
-            const Square r_from = (us == Color::White) ? Square::h1 : Square::h8;
-            const Square r_to   = (us == Color::White) ? Square::f1 : Square::f8;
-            remove_piece(r_to);
-            put_piece(make_piece(us, PieceType::Rook), r_from);
-        } else if (fl == MoveFlag::QueenCastle) {
-            const Square r_from = (us == Color::White) ? Square::a1 : Square::a8;
-            const Square r_to   = (us == Color::White) ? Square::d1 : Square::d8;
-            remove_piece(r_to);
-            put_piece(make_piece(us, PieceType::Rook), r_from);
-        }
-
-        // 3. 将到达格 to 上的棋子移回起点格 from（若是升变则退回为兵）
-        const Piece moved_on_to = piece_on(to);
-        remove_piece(to);
-        if (m.is_promotion()) {
-            put_piece(make_piece(us, PieceType::Pawn), from);
+        // 2. 王车易位悔棋：先移除目标格上的王和车，再放回各自起点格（兼容 960 重叠/互换）
+        if (fl == MoveFlag::KingCastle || fl == MoveFlag::QueenCastle) {
+            const bool ks = (fl == MoveFlag::KingCastle);
+            const Square k_to = ks
+                ? (us == Color::White ? Square::g1 : Square::g8)
+                : (us == Color::White ? Square::c1 : Square::c8);
+            const Square r_to = ks
+                ? (us == Color::White ? Square::f1 : Square::f8)
+                : (us == Color::White ? Square::d1 : Square::d8);
+            const Square r_from = to;
+            const Piece king = make_piece(us, PieceType::King);
+            const Piece rook = make_piece(us, PieceType::Rook);
+            remove_piece_no_hash(king, k_to);
+            remove_piece_no_hash(rook, r_to);
+            put_piece_no_hash(king, from);
+            put_piece_no_hash(rook, r_from);
         } else {
-            put_piece(moved_on_to, from);
+            // 3. 将到达格 to 上的棋子移回起点格 from（若是升变则退回为兵）
+            const Piece moved_on_to = mailbox_[sq_index(to)];
+            if (m.is_promotion()) {
+                remove_piece_no_hash(moved_on_to, to);
+                put_piece_no_hash(make_piece(us, PieceType::Pawn), from);
+            } else {
+                move_piece_no_hash(to, from, moved_on_to);
+            }
+
+            // 4. 恢复被吃掉的棋子（含过路兵吃子与常规吃子）
+            if (fl == MoveFlag::EnPassantCapture) {
+                const Square cap_sq = (us == Color::White)
+                    ? static_cast<Square>(sq_index(to) - 8U)
+                    : static_cast<Square>(sq_index(to) + 8U);
+                assert(st.captured_piece != Piece::None);
+                put_piece_no_hash(st.captured_piece, cap_sq);
+            } else if (st.captured_piece != Piece::None) {
+                put_piece_no_hash(st.captured_piece, to);
+            }
         }
 
-        // 4. 恢复被吃掉的棋子（含过路兵吃子与常规吃子）
-        if (fl == MoveFlag::EnPassantCapture) {
-            const Square cap_sq = (us == Color::White)
-                ? static_cast<Square>(sq_index(to) - 8U)
-                : static_cast<Square>(sq_index(to) + 8U);
-            assert(st.captured_piece != Piece::None);
-            put_piece(st.captured_piece, cap_sq);
-        } else if (st.captured_piece != Piece::None) {
-            put_piece(st.captured_piece, to);
-        }
-
-        // 5. 从 StateInfo 恢复易位权、过路兵格、50回合计数与精确 Zobrist 哈希
-        castling_     = st.castling;
-        ep_square_    = st.ep_square;
-        halfmove_clk_ = st.halfmove_clock;
-        zobrist_key_ = st.zobrist_key;
+        // 5. 从 StateInfo O(1) 恢复不可逆状态与全部 Zobrist / 兵型 / 非兵哈希键
+        castling_        = st.castling;
+        ep_square_       = st.ep_square;
+        halfmove_clk_    = st.halfmove_clock;
+        zobrist_key_     = st.zobrist_key;
+        pawn_key_        = st.pawn_key;
+        non_pawn_key_[0] = st.non_pawn_key[0];
+        non_pawn_key_[1] = st.non_pawn_key[1];
 
         if (history_size_ > 0) {
             --history_size_;
@@ -1019,18 +1210,27 @@ public:
     // 1. 若在搜索树内 (i <= ply) 遇到相同局面，2 次即构成循环（和棋）
     // 2. 若在对局历史中 (i > ply)，必须此前已出现至少 2 次（本步为第 3 次），才构成三次重复和棋！
     [[nodiscard]] bool is_repetition_draw(int ply) const noexcept {
+        if (halfmove_clk_ < 4) return false;
         const size_t valid_len = std::min(history_size_, kMaxHistory);
         const int end = std::min<int>(halfmove_clk_, static_cast<int>(valid_len));
         int past_game_count = 0;
-        for (int i = 2; i <= end; i += 2) {
-            const size_t idx = history_size_ - static_cast<size_t>(i);
-            if (idx < kMaxHistory&& history_keys_[idx] == zobrist_key_) {
-                if (i <= ply) {
-                    return true; // 搜索树内局部循环走法直接判和
+        if (history_size_ <= kMaxHistory) {
+            for (int i = 4; i <= end; i += 2) {
+                if (history_keys_[history_size_ - static_cast<size_t>(i)] == zobrist_key_) {
+                    if (i <= ply) {
+                        return true; // 搜索树内局部循环走法直接判和
+                    }
+                    if (++past_game_count >= 2) {
+                        return true; // 对局历史中已出现 2 次，加上当前为第 3 次，构成正式 3-fold repetition
+                    }
                 }
-                ++past_game_count;
-                if (past_game_count >= 2) {
-                    return true; // 对局历史中已出现 2 次，加上当前为第 3 次，构成正式 3-fold repetition
+            }
+        } else {
+            for (int i = 4; i <= end; i += 2) {
+                const size_t idx = history_size_ - static_cast<size_t>(i);
+                if (idx < kMaxHistory && history_keys_[idx] == zobrist_key_) {
+                    if (i <= ply) return true;
+                    if (++past_game_count >= 2) return true;
                 }
             }
         }
@@ -1104,6 +1304,10 @@ public:
     }
     [[nodiscard]] constexpr Color side_to_move() const noexcept { return side_to_move_; }
     [[nodiscard]] constexpr CastlingRights castling_rights() const noexcept { return castling_; }
+    [[nodiscard]] constexpr bool is_chess960() const noexcept { return chess960_; }
+    constexpr void set_chess960(bool enabled) noexcept { chess960_ = enabled; }
+    [[nodiscard]] constexpr Square castling_rook_sq(size_t idx) const noexcept { return castling_rook_sq_[idx]; }
+    [[nodiscard]] constexpr Bitboard castling_path(size_t idx) const noexcept { return castling_path_[idx]; }
     [[nodiscard]] constexpr Square ep_square() const noexcept { return ep_square_; }
     [[nodiscard]] constexpr uint16_t halfmove_clock() const noexcept { return halfmove_clk_; }
     [[nodiscard]] constexpr uint16_t fullmove_number() const noexcept { return fullmove_num_; }
@@ -1123,11 +1327,17 @@ private:
     Color                   side_to_move_ = Color::White;
     CastlingRights          castling_ = CastlingRights::None;
     Square                  ep_square_ = Square::None;
+    bool                    chess960_ = false;
     uint16_t                halfmove_clk_ = 0;
     uint16_t                fullmove_num_ = 1;
     uint64_t                zobrist_key_ = 0ULL;
     uint64_t                pawn_key_ = 0ULL;
     std::array<uint64_t, 2> non_pawn_key_{};
+
+    // 易位元信息置于热标量之后，确保无易位权节点（~75%）不污染热缓存行
+    std::array<Square, 4>   castling_rook_sq_{ Square::None, Square::None, Square::None, Square::None };
+    std::array<Bitboard, 4> castling_path_{};
+    std::array<uint8_t, 64> castling_mask_{};
 
     std::array<uint64_t, kMaxHistory> history_keys_{};
     size_t                            history_size_ = 0;

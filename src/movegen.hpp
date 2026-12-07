@@ -4,7 +4,7 @@
  *        Fancy Magic Bitboards (with optional BMI2 PEXT hardware acceleration),
  *        Pseudo-Legal Move Generator, Pin/En-Passant-Aware Legal Check, and Perft Suite.
  * @standard C++20 (-std=c++20 / /std:c++20)
- * @license MIT (100% Original Architecture designed for HalfKAv2 512x2 NNUE)
+ * @license GNU Affero General Public License v3.0 (AGPL-3.0)
  */
 
 #pragma once
@@ -384,19 +384,19 @@ inline constexpr LineTables kLines = generate_line_tables();
         return true;
     }
 
-    // 4. 象 / 后 斜线攻击
+    // 4. 象 / 后 斜线攻击（残局无斜线滑动子时跳过 PEXT 查表）
     const Bitboard diag_sliders =
         pos.pieces(attacker_color, PieceType::Bishop) |
         pos.pieces(attacker_color, PieceType::Queen);
-    if ((attacks::bishop_attacks(sq, occ) & diag_sliders).any()) {
+    if (diag_sliders.any() && (attacks::bishop_attacks(sq, occ) & diag_sliders).any()) {
         return true;
     }
 
-    // 5. 车 / 后 直线攻击
+    // 5. 车 / 后 直线攻击（残局无直线滑动子时跳过 PEXT 查表）
     const Bitboard orth_sliders =
         pos.pieces(attacker_color, PieceType::Rook) |
         pos.pieces(attacker_color, PieceType::Queen);
-    if ((attacks::rook_attacks(sq, occ) & orth_sliders).any()) {
+    if (orth_sliders.any() && (attacks::rook_attacks(sq, occ) & orth_sliders).any()) {
         return true;
     }
 
@@ -453,40 +453,43 @@ class MoveList {
 public:
     static constexpr size_t kMaxMoves = 256;
 
-    constexpr MoveList() noexcept = default;
+    // 零初始化开销构造：不对 256 槽位执行 512 字节 memset，所有槽位均在写入后通过 size_ 区间读取
+    MoveList() noexcept : size_(0) {}
 
-    constexpr void push_back(Move m) noexcept {
+    void push_back(Move m) noexcept {
         assert(size_ < kMaxMoves);
         moves_[size_++] = m;
     }
 
-    constexpr void emplace_back(Square from, Square to, MoveFlag flags = MoveFlag::Quiet) noexcept {
+    void emplace_back(Square from, Square to, MoveFlag flags = MoveFlag::Quiet) noexcept {
         assert(size_ < kMaxMoves);
         moves_[size_++] = Move(from, to, flags);
     }
 
-    [[nodiscard]] constexpr size_t size() const noexcept { return size_; }
-    [[nodiscard]] constexpr bool empty() const noexcept { return size_ == 0; }
-    constexpr void clear() noexcept { size_ = 0; }
+    [[nodiscard]] size_t size() const noexcept { return size_; }
+    [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+    void clear() noexcept { size_ = 0; }
 
-    [[nodiscard]] constexpr Move operator[](size_t idx) const noexcept {
+    [[nodiscard]] Move operator[](size_t idx) const noexcept {
         assert(idx < size_);
         return moves_[idx];
     }
 
-    [[nodiscard]] constexpr Move& operator[](size_t idx) noexcept {
+    [[nodiscard]] Move& operator[](size_t idx) noexcept {
         assert(idx < size_);
         return moves_[idx];
     }
 
-    [[nodiscard]] constexpr const Move* begin() const noexcept { return moves_.data(); }
-    [[nodiscard]] constexpr const Move* end() const noexcept { return moves_.data() + size_; }
-    [[nodiscard]] constexpr Move* begin() noexcept { return moves_.data(); }
-    [[nodiscard]] constexpr Move* end() noexcept { return moves_.data() + size_; }
+    [[nodiscard]] const Move* begin() const noexcept { return moves_.data(); }
+    [[nodiscard]] const Move* end() const noexcept { return moves_.data() + size_; }
+    [[nodiscard]] Move* begin() noexcept { return moves_.data(); }
+    [[nodiscard]] Move* end() noexcept { return moves_.data() + size_; }
 
 private:
-    std::array<Move, kMaxMoves> moves_;
-    size_t                      size_ = 0;
+    union {
+        std::array<Move, kMaxMoves> moves_;
+    };
+    size_t size_ = 0;
 };
 
 // ============================================================================
@@ -629,11 +632,11 @@ inline void generate_pseudo_legal_moves(const Position& pos, MoveList& list) noe
     // 2. 马走法 (Knights)
     // ------------------------------------------------------------------------
     for (Square from : pos.pieces(us, PieceType::Knight)) {
-        const Bitboard targets = attacks::knight_attacks(from) & ~our_bb;
-        for (Square to : (targets & their_bb)) {
+        const Bitboard atk = attacks::knight_attacks(from);
+        for (Square to : (atk & their_bb)) {
             list.emplace_back(from, to, MoveFlag::Capture);
         }
-        for (Square to : (targets & empty_bb)) {
+        for (Square to : (atk & empty_bb)) {
             list.emplace_back(from, to, MoveFlag::Quiet);
         }
     }
@@ -642,11 +645,11 @@ inline void generate_pseudo_legal_moves(const Position& pos, MoveList& list) noe
     // 3. 象走法 (Bishops)
     // ------------------------------------------------------------------------
     for (Square from : pos.pieces(us, PieceType::Bishop)) {
-        const Bitboard targets = attacks::bishop_attacks(from, occ_bb) & ~our_bb;
-        for (Square to : (targets & their_bb)) {
+        const Bitboard atk = attacks::bishop_attacks(from, occ_bb);
+        for (Square to : (atk & their_bb)) {
             list.emplace_back(from, to, MoveFlag::Capture);
         }
-        for (Square to : (targets & empty_bb)) {
+        for (Square to : (atk & empty_bb)) {
             list.emplace_back(from, to, MoveFlag::Quiet);
         }
     }
@@ -655,11 +658,11 @@ inline void generate_pseudo_legal_moves(const Position& pos, MoveList& list) noe
     // 4. 车走法 (Rooks)
     // ------------------------------------------------------------------------
     for (Square from : pos.pieces(us, PieceType::Rook)) {
-        const Bitboard targets = attacks::rook_attacks(from, occ_bb) & ~our_bb;
-        for (Square to : (targets & their_bb)) {
+        const Bitboard atk = attacks::rook_attacks(from, occ_bb);
+        for (Square to : (atk & their_bb)) {
             list.emplace_back(from, to, MoveFlag::Capture);
         }
-        for (Square to : (targets & empty_bb)) {
+        for (Square to : (atk & empty_bb)) {
             list.emplace_back(from, to, MoveFlag::Quiet);
         }
     }
@@ -668,11 +671,11 @@ inline void generate_pseudo_legal_moves(const Position& pos, MoveList& list) noe
     // 5. 后走法 (Queens)
     // ------------------------------------------------------------------------
     for (Square from : pos.pieces(us, PieceType::Queen)) {
-        const Bitboard targets = attacks::queen_attacks(from, occ_bb) & ~our_bb;
-        for (Square to : (targets & their_bb)) {
+        const Bitboard atk = attacks::queen_attacks(from, occ_bb);
+        for (Square to : (atk & their_bb)) {
             list.emplace_back(from, to, MoveFlag::Capture);
         }
-        for (Square to : (targets & empty_bb)) {
+        for (Square to : (atk & empty_bb)) {
             list.emplace_back(from, to, MoveFlag::Quiet);
         }
     }
@@ -683,50 +686,32 @@ inline void generate_pseudo_legal_moves(const Position& pos, MoveList& list) noe
     const Bitboard king_bb = pos.pieces(us, PieceType::King);
     if (king_bb.any()) {
         const Square ksq = king_bb.lsb();
-        const Bitboard k_targets = attacks::king_attacks(ksq) & ~our_bb;
-        for (Square to : (k_targets & their_bb)) {
+        const Bitboard k_atk = attacks::king_attacks(ksq);
+        for (Square to : (k_atk & their_bb)) {
             list.emplace_back(ksq, to, MoveFlag::Capture);
         }
-        for (Square to : (k_targets & empty_bb)) {
+        for (Square to : (k_atk & empty_bb)) {
             list.emplace_back(ksq, to, MoveFlag::Quiet);
         }
 
-        // 王车易位生成（要求通道无阻挡子，且起点/途经格/终点格在 is_legal 或此处初步筛查）
+        // 王车易位生成（无易位权直接短路零访存；有易位权用预计算 castling_path_ O(1) 判阻挡，同时兼容标准与 Chess960）
         const CastlingRights cr = pos.castling_rights();
-        if (us == Color::White && ksq == Square::e1) {
-            // 白方王翼易位 O-O (e1 -> g1, 需 f1, g1 为空)
-            if ((cr & CastlingRights::WhiteKingside) != CastlingRights::None) {
-                constexpr Bitboard kPathF1G1((1ULL << sq_index(Square::f1)) | (1ULL << sq_index(Square::g1)));
-                if ((occ_bb & kPathF1G1).empty()) {
-                    list.emplace_back(Square::e1, Square::g1, MoveFlag::KingCastle);
+        if (cr != CastlingRights::None) {
+            const CastlingRights ks_flag = (us == Color::White) ? CastlingRights::WhiteKingside : CastlingRights::BlackKingside;
+            const CastlingRights qs_flag = (us == Color::White) ? CastlingRights::WhiteQueenside : CastlingRights::BlackQueenside;
+
+            if ((cr & ks_flag) != CastlingRights::None) {
+                const size_t idx = Position::castling_index(us, true);
+                const Square r_sq = pos.castling_rook_sq(idx);
+                if (r_sq != Square::None && (occ_bb & pos.castling_path(idx)).empty()) {
+                    list.emplace_back(ksq, r_sq, MoveFlag::KingCastle);
                 }
             }
-            // 白方后翼易位 O-O-O (e1 -> c1, 需 b1, c1, d1 为空)
-            if ((cr & CastlingRights::WhiteQueenside) != CastlingRights::None) {
-                constexpr Bitboard kPathB1C1D1(
-                    (1ULL << sq_index(Square::b1)) |
-                    (1ULL << sq_index(Square::c1)) |
-                    (1ULL << sq_index(Square::d1)));
-                if ((occ_bb & kPathB1C1D1).empty()) {
-                    list.emplace_back(Square::e1, Square::c1, MoveFlag::QueenCastle);
-                }
-            }
-        } else if (us == Color::Black && ksq == Square::e8) {
-            // 黑方王翼易位 O-O (e8 -> g8, 需 f8, g8 为空)
-            if ((cr & CastlingRights::BlackKingside) != CastlingRights::None) {
-                constexpr Bitboard kPathF8G8((1ULL << sq_index(Square::f8)) | (1ULL << sq_index(Square::g8)));
-                if ((occ_bb & kPathF8G8).empty()) {
-                    list.emplace_back(Square::e8, Square::g8, MoveFlag::KingCastle);
-                }
-            }
-            // 黑方后翼易位 O-O-O (e8 -> c8, 需 b8, c8, d8 为空)
-            if ((cr & CastlingRights::BlackQueenside) != CastlingRights::None) {
-                constexpr Bitboard kPathB8C8D8(
-                    (1ULL << sq_index(Square::b8)) |
-                    (1ULL << sq_index(Square::c8)) |
-                    (1ULL << sq_index(Square::d8)));
-                if ((occ_bb & kPathB8C8D8).empty()) {
-                    list.emplace_back(Square::e8, Square::c8, MoveFlag::QueenCastle);
+            if ((cr & qs_flag) != CastlingRights::None) {
+                const size_t idx = Position::castling_index(us, false);
+                const Square r_sq = pos.castling_rook_sq(idx);
+                if (r_sq != Square::None && (occ_bb & pos.castling_path(idx)).empty()) {
+                    list.emplace_back(ksq, r_sq, MoveFlag::QueenCastle);
                 }
             }
         }
@@ -894,21 +879,36 @@ inline void generate_captures(const Position& pos, MoveList& list) noexcept {
     if (king_bb.empty()) return false;
     const Square ksq = king_bb.lsb();
 
-    // 1. 王车易位合法性：王不能正被将军，且途经格与目标格均不能受敌方攻击
-    if (fl == MoveFlag::KingCastle) {
-        const Square pass_sq = (us == Color::White) ? Square::f1 : Square::f8;
-        const Square dest_sq = (us == Color::White) ? Square::g1 : Square::g8;
-        if (is_square_attacked(pos, ksq,     them, occ_bb)) return false;
-        if (is_square_attacked(pos, pass_sq, them, occ_bb)) return false;
-        if (is_square_attacked(pos, dest_sq, them, occ_bb)) return false;
-        return true;
-    }
-    if (fl == MoveFlag::QueenCastle) {
-        const Square pass_sq = (us == Color::White) ? Square::d1 : Square::d8;
-        const Square dest_sq = (us == Color::White) ? Square::c1 : Square::c8;
-        if (is_square_attacked(pos, ksq,     them, occ_bb)) return false;
-        if (is_square_attacked(pos, pass_sq, them, occ_bb)) return false;
-        if (is_square_attacked(pos, dest_sq, them, occ_bb)) return false;
+    // 1. 王车易位合法性（严格符合 FIDE 标准与 Chess960 规则）：
+    //    (a) 易位前王起点、全部途经格及目标格均不受敌方攻击；
+    //    (b) 易位完成（移除原王车并放至目标格）后，王目标格不受敌方穿透攻击（防范 960 底线车水平牵制）
+    if (fl == MoveFlag::KingCastle || fl == MoveFlag::QueenCastle) {
+        const bool ks = (fl == MoveFlag::KingCastle);
+        const uint8_t r_rank = (us == Color::White) ? 0U : 7U;
+        const Square k_to = ks
+            ? (us == Color::White ? Square::g1 : Square::g8)
+            : (us == Color::White ? Square::c1 : Square::c8);
+        const Square r_to = ks
+            ? (us == Color::White ? Square::f1 : Square::f8)
+            : (us == Color::White ? Square::d1 : Square::d8);
+        const Square r_from = to;
+
+        const uint8_t f0 = std::min(file_of(ksq), file_of(k_to));
+        const uint8_t f1 = std::max(file_of(ksq), file_of(k_to));
+        for (uint8_t f = f0; f <= f1; ++f) {
+            if (is_square_attacked(pos, make_square(f, r_rank), them, occ_bb)) {
+                return false;
+            }
+        }
+
+        Bitboard occ_after = occ_bb;
+        occ_after.clear(ksq);
+        occ_after.clear(r_from);
+        occ_after.set(k_to);
+        occ_after.set(r_to);
+        if (is_square_attacked(pos, k_to, them, occ_after)) {
+            return false;
+        }
         return true;
     }
 

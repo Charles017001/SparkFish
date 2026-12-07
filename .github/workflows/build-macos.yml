@@ -1,0 +1,41 @@
+name: Build SparkFish 4.1 macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      nnue_url:
+        description: "Direct download URL for SparkfishV4.nnue (69,278,980 bytes)"
+        required: false
+        default: "https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v5/SparkfishV4.nnue"
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Download SparkfishV4.nnue
+        run: |
+          URL="${{ inputs.nnue_url || 'https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v5/SparkfishV4.nnue' }}"
+          curl -fL -o SparkfishV4.nnue "$URL"
+          ls -lh SparkfishV4.nnue
+
+      - name: Build macOS Apple Silicon (arm64) & Intel (x86_64 AVX2)
+        run: |
+          make macos-arm64 EVALFILE=SparkfishV4.nnue
+          make macos-x64   EVALFILE=SparkfishV4.nnue
+          ls -lh sparkfish-4.1-macos-*
+
+      - name: Verify embedded NNUE, self-test, and OpenBench bench (Apple Silicon)
+        run: |
+          rm -f SparkfishV4.nnue
+          printf "uci\nisready\nquit\n" | ./sparkfish-4.1-macos-arm64 | grep -E "SparkFish|NNUE|readyok"
+          ./sparkfish-4.1-macos-arm64 --self-test
+          ./sparkfish-4.1-macos-arm64 bench
+
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: SparkFish-4.1-macOS
+          path: sparkfish-4.1-macos-*
