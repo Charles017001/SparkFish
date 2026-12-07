@@ -6,7 +6,7 @@ on:
       nnue_url:
         description: "Direct download URL for SparkfishV4.nnue (69,278,980 bytes)"
         required: false
-        default: "https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v5/SparkfishV4.nnue"
+        default: "https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v7/SparkfishV4.nnue"
 
 jobs:
   build-android:
@@ -17,7 +17,7 @@ jobs:
 
       - name: Download SparkfishV4.nnue
         run: |
-          URL="${{ inputs.nnue_url || 'https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v5/SparkfishV4.nnue' }}"
+          URL="${{ inputs.nnue_url || 'https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v7/SparkfishV4.nnue' }}"
           curl -fL -o SparkfishV4.nnue "$URL"
           ls -lh SparkfishV4.nnue
 
