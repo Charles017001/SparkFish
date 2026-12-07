@@ -47,6 +47,9 @@ Time control:[Lichess Blitz/rapid/bullet](https://lichess.org/@/SparkchessEngine
 
 CCRL [blitz benchmark](https://www.computerchess.org/).
 
+Current Ratings:4.0    Tested by CCI
+
+STC:2904  LTC:3243 VLTC:3316
 </div>
 
 
