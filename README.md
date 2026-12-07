@@ -47,32 +47,8 @@ Time control:[Lichess Blitz/rapid/bullet](https://lichess.org/@/SparkchessEngine
 
 CCRL [blitz benchmark](https://www.computerchess.org/).
 
-| Rank | Name | CCRL(Estimated) | Elo(Lichess) | + | - | games | score | oppo. | draws |
-| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1 | [SparkFish 3.2.1](https://github.com/Lester-chess/SparkFish/releases/tag/v3.2.1) | 3295| 2717 | 0 | 0 | 0 | 0 | 0 | 0 |
-| 2 | [SparkFish 3.2.0](https://github.com/Lester-chess/SparkFish/releases/tag/v3.2.0) | 3250 | 2701 | 0 | 0 | 0 | 0 | 0 | 0 |
-| 3 | [SparkFish 3.1.0](https://github.com/Lester-chess/SparkFish/releases/tag/v3.1.0) | 3191 | 2690 | 0 | 0 | 0 | 0 | 0 | 0 |
-| 4 | [SparkFish 3.0.0](https://github.com/Lester-chess/SparkFish/releases/tag/v3.0) | 3055 | 2669 | 0 | 0 | 0 | 0 | 0 | 0 |
-| 5 | [SparkFish 1.4.1](https://github.com/Lester-chess/SparkFish/releases/tag/v1.4.1) | 2685 | 2491 | 0 | 0 | 0 | 0 | 0 | 0 |
-| 6 | [SparkFish 1.3.0](https://github.com/Lester-chess/SparkFish/releases/tag/v1.3) | 2585 | 2369 | 0 | 0 | 0 | 0 | 0 | 0 |
-| 7 | [SparkFish 1.0.0](https://github.com/Lester-chess/SparkFish/releases/tag/v1.0) | 2450 | 2350 | 0 | 0 | 0 | 0 | 0 | 0 |
----
 
 
-</div>
-</div>
-
-Estimated ELO of SparkFish 4.1 DEVL1:     1 Thread /128MB hash /Book:8moves_v3.pgn,Time control:40+0.4(s)
-```bash
-# Score of SparkFish 4.1 l1 vs Komodo 14.1: 176 - 106 - 168  [0.578] 450
-# ...      SparkFish 4.1 l1 playing White: 152 - 14 - 59  [0.807] 225
-# ...      SparkFish 4.1 l1 playing Black: 24 - 92 - 109  [0.349] 225
-# ...      White vs Black: 244 - 38 - 168  [0.729] 450
-# Elo difference: 54.5 +/- 25.5, LOS: 100.0 %, DrawRatio: 37.3 %
-SPRT: llr 2.97 (100.8%), lbound -2.94, ubound 2.94 - H1 was accepted
-```
-
-SparkFish is tested to prove that it is a little bit stronger than the Last version of Komodo.The next goal is to catch up with dragon 1.Due to my pc specs,i can not do too much game to get more precise Elo
 
 ## 1. System Requirements & Installation
 
@@ -88,7 +64,7 @@ SparkFish is tested to prove that it is a little bit stronger than the Last vers
 ```bash
 # Clone the repository
 git clone [https://github.com/your-repo/sparkchess.git](https://github.com/your-repo/sparkchess.git)
-cd sparkchess
+cd SparkFish
 
 # Build using G++ with optimization flags
 g++ -O3 -std=c++17 -fopenmp -march=native src/*.cpp -o bin/sparkchess
