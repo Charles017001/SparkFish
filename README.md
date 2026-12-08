@@ -65,15 +65,20 @@ STC:2904  LTC:3243 VLTC:3316
 
 #### On Linux (Native / AutoDL / VPS)
 ```bash
-# Clone the repository
-git clone [https://github.com/your-repo/sparkchess.git](https://github.com/your-repo/sparkchess.git)
-cd SparkFish
+# Put NNUE file in the root directory. 
+make native
 
-# Build using G++ with optimization flags
-g++ -O3 -std=c++17 -fopenmp -march=native src/*.cpp -o bin/sparkchess
+# 
+make avx2-bmi2 STATIC=1   # sparkfish-4.1-linux-avx2-bmi2
+make avx2      STATIC=1   # sparkfish-4.1-linux-avx2（无 PEXT）
+make avx512    STATIC=1   # sparkfish-4.1-linux-avx512
+make sse41     STATIC=1   # sparkfish-4.1-linux-sse41
 
-# Grant executable permissions
-chmod +x bin/sparkchess
+#
+make EXE=SparkFish EVALFILE=/path/to/SparkfishV4.nnue
+
+# 若使用 Clang(CC=clang)
+make native CXX=clang++ CC=clang
 ```
 
 #### On Windows:PGO,use MSVC
@@ -117,112 +122,7 @@ quit                      # Terminate the engine
 
 ---
 
-## 3.Pytorch NNUE Trainer Manual
-# NNUE PyTorch Trainer User Guide
-
-This document provides instructions on how to set up and use the NNUE PyTorch trainer for model training and exporting. Depending on your local environment setup preferences, the guide is divided into two scenarios: **Training without a Virtual Environment** and **Training with a Virtual Environment**.
-
-## Scenario 1: Training without a Virtual Environment
-
-If you are training directly in your system's global Python environment, please follow the steps below:
-
-### 1. Environment Preparation & Dependency Installation
-
-1. **Python Version Requirement**: **Python 3.11** is recommended.
-
-2. **Install Basic Dependencies**: Open Command Prompt (CMD) in the root directory of the trainer and use `pip` to install the required dependencies listed in `requirements.txt`:
-
-```cmd
-pip install -r requirements.txt
-```
-
-3. **Install PyTorch (CUDA Version)**: Based on your current Python version and GPU driver support, visit the [Official PyTorch Website](https://pytorch.org/get-started/locally/) to obtain and run the appropriate installation command for CUDA-accelerated PyTorch.
-
-4. **Compile the Data Loader**: Navigate to the trainer folder and run the batch script to generate `training_data_loader.dll`:
-
-```cmd
-build-dataloader-windows.bat
-```
-
-### 2. Dataset Preparation & Starting the Training
-
-1. **Obtain the Dataset**:
-   You can download `.binpack` dataset files from the official HuggingFace repository:
-
-   * Dataset URL: [official-stockfish/master-binpacks](https://huggingface.co/datasets/official-stockfish/master-binpacks/tree/main)
-
-   * **Training Recommendation**: It is recommended to use a dataset of around **30-40GB** and better to mix 4-5 binpacks and train for **70-80 epochs**.Estimated Training time 3-4 Hours.
-
-2. **Run the Training Command**:
-   Once the preparation is complete, run the following command in the command line to start training:
-
-```cmd
-python train.py "1.binpack" "2.binpack" "3.binpack" "4.binpack" --features="HalfKAv2^" --l1=1024 --max-epochs=x
-```
-
-   > **Parameter Description**:
-   >
-   > * `"path/to/your_dataset.binpack"`: Replace this with the actual file path and name of your `.binpack` dataset.
-   >
-   > * `--max-epochs=x`: Replace `x` with your desired number of training epochs (e.g., `--max-epochs=25`).
-
-### 3. Exporting (Serializing) the NNUE Model File
-
-After training is complete, you need to convert the generated checkpoint file (`.ckpt`) into the `.nnue` format usable by the engine.
-
-1. **Run the Serialization Command**:
-
-```cmd
-python serialize.py "logs\training_logs\version_x\checkpoints\last.ckpt" "..\engine\custom_512x2.nnue" --features="HalfKAv2^" --l1=1024 --l2=16 --l3=32
-```
-
-   > **Note**: `version_x` in the path (e.g., `version_0`, `version_1`, etc.) varies depending on your training runs and parameters. Please check the `logs\training_logs` folder first to locate the directory containing the latest checkpoint file.
-
-2. **Deployment & Application**:
-   Ensure that the generated `.nnue` file and the engine binary file (`.exe`) are placed in the **same directory**. The engine will automatically load the network file upon startup.
-
-## Scenario 2: Training with a Virtual Environment
-
-If you prefer to keep your system environment clean by using a virtual environment (such as `venv` or `conda`) for training, please follow the workflow below:
-
-### 1. Navigate to the Directory & Activate the Virtual Environment
-
-1. Open Command Prompt (CMD) and navigate to the `nnue-pytorch` folder:
-
-```cmd
-cd /d "path\to\your\nnue-pytorch"
-```
-
-2. **Activate the Virtual Environment** (choose the activation command based on the tool and location where you installed your virtual environment):
-
-   * **If you are using `venv`**:
-
-```cmd
-# Assuming the virtual environment folder is named venv and is in the current directory
-.\venv\Scripts\activate
-```
-
-   * **If you are using `conda`**:
-
-```cmd
-conda activate your_env_name
-```
-
-### 2. Configuration & Training
-
-Once the virtual environment is successfully activated (you will see `(your_env_name)` at the beginning of the command prompt), all subsequent steps are identical to **Scenario 1**:
-
-1. Run `pip install -r requirements.txt` to install dependencies, and install the matching PyTorch CUDA version.
-
-2. Run `build-dataloader-windows.bat` to generate `training_data_loader.dll`.
-
-3. Use the `python train.py` command to load the dataset and start training.
-
-4. Use the `python serialize.py` command to export the `.ckpt` file to a `.nnue` file and place it in the same directory as the engine binary.
-
-
-
-## 4. Validation & Elo Testing (SPRT)
+## 2. Validation & Elo Testing (SPRT)
 
 Validate that the updated weights produce a measurable Elo increase using Sequential Probability Ratio Testing (SPRT):
 
