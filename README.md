@@ -51,7 +51,7 @@ Current Ratings:4.0    Tested by CCI
 
 STC:2904  LTC:3243 VLTC:3316
 </div>
-
+</div>
 
 ## 1. System Requirements & Installation
 
