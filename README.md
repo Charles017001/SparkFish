@@ -122,7 +122,7 @@ quit                      # Terminate the engine
 
 ---
 
-## 2. Validation & Elo Testing (SPRT)
+## 3. Validation & Elo Testing (SPRT)
 
 Validate that the updated weights produce a measurable Elo increase using Sequential Probability Ratio Testing (SPRT):
 
@@ -139,12 +139,12 @@ cutechess-cli \
 ```
 ---
 
-### 3. The Core of the Engine
+### 4. The Core of the Engine
 SparkFish 4.x is powered by the **K32H3^** NNUE architecture (`SparkFishV4`), featuring a `(67584 -> 1024)x2 -> 16 -> 32 -> 1 (x4)` topology trained on binpacks from the [`official-stockfish`](https://huggingface.co/official-stockfish) Hugging Face datasets.
 > **Note:**: NNUE network in my repo works only for the versions I write in the release notes,do not try to use them in different versions.
 
 
-### . License
+### 5. License
 SparkFish is free, open-source software:
 - **Versions 1.0 – 4.0:** Distributed under the **GNU GPLv3** (`GPL-3.0`).
 - **Version 4.1-dev and later:** Distributed under the **GNU AGPLv3** (`AGPL-3.0`).
