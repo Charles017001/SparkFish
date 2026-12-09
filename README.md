@@ -138,7 +138,6 @@ cutechess-cli \
   -concurrency 10
 ```
 ---
-## 3. The core of the engine
 
 ### 3. The Core of the Engine
 SparkFish 4.x is powered by the **K32H3^** NNUE architecture (`SparkFishV4`), featuring a `(67584 -> 1024)x2 -> 16 -> 32 -> 1 (x4)` topology trained on binpacks from the [`official-stockfish`](https://huggingface.co/official-stockfish) Hugging Face datasets.
