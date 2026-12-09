@@ -70,14 +70,14 @@ make native
 
 # 
 make avx2-bmi2 STATIC=1   # sparkfish-4.1-linux-avx2-bmi2
-make avx2      STATIC=1   # sparkfish-4.1-linux-avx2（无 PEXT）
+make avx2      STATIC=1   # sparkfish-4.1-linux-avx2（no PEXT）
 make avx512    STATIC=1   # sparkfish-4.1-linux-avx512
 make sse41     STATIC=1   # sparkfish-4.1-linux-sse41
 
 #
 make EXE=SparkFish EVALFILE=/path/to/SparkfishV4.nnue
 
-# 若使用 Clang(CC=clang)
+#  Clang(CC=clang)
 make native CXX=clang++ CC=clang
 ```
 
@@ -143,7 +143,8 @@ cutechess-cli \
 SparkFish 4.x is powered by the **K32H3^** NNUE architecture (`SparkFishV4`), featuring a `(67584 -> 1024)x2 -> 16 -> 32 -> 1 (x4)` topology trained on binpacks from the [`official-stockfish`](https://huggingface.co/official-stockfish) Hugging Face datasets.
 > **Note:**: NNUE network in my repo works only for the versions I write in the release notes,do not try to use them in different versions.
 
-### 4. License
+
+### . License
 SparkFish is free, open-source software:
 - **Versions 1.0 – 4.0:** Distributed under the **GNU GPLv3** (`GPL-3.0`).
 - **Version 4.1-dev and later:** Distributed under the **GNU AGPLv3** (`AGPL-3.0`).
