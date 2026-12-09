@@ -138,4 +138,12 @@ cutechess-cli \
   -concurrency 10
 ```
 ---
+## 3. The core of the engine
 
+SparkFish is powered by a strong K32H3 net,Named SparkFishV4 for 4.x series SparkFish,the net(1024x2->16->32->1),provides accurate and powerful attack for sparkfish,it is trained by binpacks from stockfish-official huggingface datasets.
+To be noticed: NNUE network in my repo works only for the versions I write in the release notes,do not try to use them in different versions.
+
+## 4. License
+The SparkFish is a free chess engine,distributed under GPLV3(from version 1.0-4.0),and AGPLV3(from version 4.1 DEV)
+
+Copyright © 2026 Charles Everett
