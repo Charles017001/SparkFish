@@ -1,7 +1,8 @@
 ## SparkFish is a UCI chess engine written by Charles . This file states plainly where its code, ideas, data and tools come from.
 
 ## 1:Code origin:
-I used to built a Chess engine by myself,and after 1.0,I start to use AI to assist me to fix and improve the engine,the AI helped me a lot in Search.hpp,and provides me a lot of ideas,and i ran hundreds of tests to check and decide what to change or remove.
+I built a Chess engine by myself,and after 1.0,I started to use AI to assist me to fix and improve the engine,the AI helped me a lot in Search.hpp,and provides me a lot of ideas,and i ran hundreds of tests to check and decide what to change or remove.
+
 ## 2. Ideas and techniques taken from other engines
 
 Stockfish and its contributors: search heuristics such as singular extensions, internal iterative reduction, ProbCut, continuation and correction history, hindsight-based depth adjustment, and endgame scale factors.
@@ -17,16 +18,17 @@ Network file format :NNUE,L1=1024
 2. Training data
 Source datasets: https://huggingface.co/datasets/official-stockfish/master-binpacks/tree/main
 Totals: pipeline throughput ~123.4 billion positions, ~39.9 billion valid, ~24.4 billion unique. 
-No third-party engine's evaluation was used beyond what is listed above.
-I am very sorry,for limit PC and cloud calculate hours,even I have Datagen functions,it is still a big challenge for me to put out my self-trained NNUE network.
+These positions carry evaluations produced by Leela Chess Zero and Stockfish
+I am very sorry,for limit PC and cloud calculate hours,even I have Datagen functions,it is still a big challenge for me to put out my NNUE networktrained my self-play datasets.
 
 ## 4. Training tools
 Trainer: NNUE-pytorch
 Hardware and training time: RTX 4050 laptop,Ryzen 7 7435H PC with 32GB ram.
+For cloud GPU training:A10/V100 GPU
 
 ## 5. Libraries and resources
 Syzygy tablebase probing: Fathom, MIT
-Opening book: Perfect 2023.bin
+Opening book: None
 Test openings: None
 Testing tools: Cutechess-cli/Fastchess-GUI
 
@@ -39,4 +41,4 @@ Some identifiers (Sparkchess/Valkyrie) came from an earlier internal version.
 
 ## 8. Licence
 
-SparkFish is released under AGPV3 after 4.1 DEV.
+SparkFish is released under AGPL-V3 after 4.1 DEV.
