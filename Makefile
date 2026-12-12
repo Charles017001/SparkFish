@@ -1,18 +1,16 @@
 # ============================================================================
-# SparkFish-261207L3 Cross-Platform & OpenBench Makefile
+# SparkFish 4.1 Cross-Platform & OpenBench Makefile (src/ layout)
 #
-# Supports:
+# Usage:
 #   - OpenBench standard : make EXE=<out> EVALFILE=<path/to/net.nnue>
 #   - Linux GCC / Clang  : make [avx2-bmi2 | avx2 | avx512 | sse41 | native]
 #   - Windows MinGW-w64  : mingw32-make EXE=SparkFish.exe EVALFILE=SparkfishV4.nnue
 #   - macOS (arm64/x64)  : make macos-arm64 / make macos-x64
-#   - Android NDK arm64  : make ANDROID=1 CXX=.../aarch64-linux-android24-clang++ CC=.../aarch64-linux-android24-clang
-#
-# Note: Keeps MSVC local files (tbprobe.obj, nnue_embed.res, SparkFish_AVX2.exe)
-# completely untouched.
+#   - Android NDK arm64  : make android-arm64 CXX=.../aarch64-linux-android24-clang++ CC=.../aarch64-linux-android24-clang
 # ============================================================================
 
 UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
+UNAME_M := $(shell uname -m 2>/dev/null || echo x86_64)
 
 # Platform detection
 ifeq ($(OS),Windows_NT)
@@ -42,7 +40,6 @@ else
 endif
 
 # Architecture flags (OpenBench uses native by default; CI overrides ARCH_FLAGS)
-UNAME_M := $(shell uname -m 2>/dev/null || echo x86_64)
 ifeq ($(TARGET_OS),android)
     ARCH_FLAGS ?= -march=armv8-a+simd
 else ifeq ($(TARGET_OS),macos)
@@ -55,12 +52,18 @@ else
     ARCH_FLAGS ?= -march=native
 endif
 
+# Source layout (sources live under src/ and src/syzygy/)
+SRC_DIR  := src
+MAIN_SRC := $(SRC_DIR)/main.cpp
+TB_SRC   := $(SRC_DIR)/syzygy/tbprobe.c
+TB_OBJ   := build_tbprobe_cc.o
+
 # Base C++20 & C11 flags
-CXXFLAGS := -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Wno-unused-parameter -I. -Isyzygy $(ARCH_FLAGS)
-CFLAGS   := -std=c11 -O3 -DNDEBUG -I. -Isyzygy $(ARCH_FLAGS)
+CXXFLAGS := -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Wno-unused-parameter -I$(SRC_DIR) -I$(SRC_DIR)/syzygy $(ARCH_FLAGS)
+CFLAGS   := -std=c11 -O3 -DNDEBUG -I$(SRC_DIR) -I$(SRC_DIR)/syzygy $(ARCH_FLAGS)
 LDFLAGS  :=
 
-# Optional LTO (default on for non-Android/non-macOS or when LTO=1)
+# Optional LTO (default on except Android; macOS targets set LTO=0 explicitly)
 LTO ?= 1
 ifeq ($(LTO),1)
     ifneq ($(TARGET_OS),android)
@@ -99,31 +102,28 @@ else ifneq ($(wildcard SparkfishV4.nnue),)
     CXXFLAGS += -DSPARKFISH_EMBED_NNUE "-DSPARKFISH_EVALFILE=\"SparkfishV4.nnue\""
 endif
 
-# Intermediate Syzygy object (separate from MSVC tbprobe.obj)
-TB_OBJ := build_tbprobe_cc.o
-
 .PHONY: all openbench native avx2-bmi2 avx2 avx512 sse41 macos-arm64 macos-x64 android-arm64 clean
 
 all: openbench
 
 openbench:
-	$(CC) $(CFLAGS) -c syzygy/tbprobe.c -o $(TB_OBJ)
-	$(CXX) $(CXXFLAGS) main.cpp $(TB_OBJ) -o "$(EXE)" $(LDFLAGS)
+	$(CC) $(CFLAGS) -c $(TB_SRC) -o $(TB_OBJ)
+	$(CXX) $(CXXFLAGS) $(MAIN_SRC) $(TB_OBJ) -o "$(EXE)" $(LDFLAGS)
 
 native:
-	$(MAKE) openbench ARCH_FLAGS="-march=native" EXE="$(EXE)" EVALFILE="$(EVALFILE)"
+	$(MAKE) openbench ARCH_FLAGS="-march=native" EXE="$(EXE)" EVALFILE="$(EVALFILE)" STATIC="$(STATIC)"
 
 avx2-bmi2:
-	$(MAKE) openbench ARCH_FLAGS="-mavx2 -mbmi2 -mpopcnt" EXE="$(if $(filter SparkFish SparkFish.exe,$(EXE)),sparkfish-4.1-avx2-bmi2$(if $(filter windows,$(TARGET_OS)),.exe,),$(EXE))" EVALFILE="$(EVALFILE)"
+	$(MAKE) openbench ARCH_FLAGS="-mavx2 -mbmi2 -mpopcnt" EXE="$(if $(filter SparkFish SparkFish.exe,$(EXE)),sparkfish-4.1-linux-avx2-bmi2$(if $(filter windows,$(TARGET_OS)),.exe,),$(EXE))" EVALFILE="$(EVALFILE)" STATIC="$(STATIC)"
 
 avx2:
-	$(MAKE) openbench ARCH_FLAGS="-mavx2 -mpopcnt -DVALKYRIE_NO_PEXT" EXE="$(if $(filter SparkFish SparkFish.exe,$(EXE)),sparkfish-4.1-avx2$(if $(filter windows,$(TARGET_OS)),.exe,),$(EXE))" EVALFILE="$(EVALFILE)"
+	$(MAKE) openbench ARCH_FLAGS="-mavx2 -mpopcnt -DVALKYRIE_NO_PEXT" EXE="$(if $(filter SparkFish SparkFish.exe,$(EXE)),sparkfish-4.1-linux-avx2$(if $(filter windows,$(TARGET_OS)),.exe,),$(EXE))" EVALFILE="$(EVALFILE)" STATIC="$(STATIC)"
 
 avx512:
-	$(MAKE) openbench ARCH_FLAGS="-mavx512f -mavx512bw -mavx512vl -mavx512dq -mbmi2 -mpopcnt" EXE="$(if $(filter SparkFish SparkFish.exe,$(EXE)),sparkfish-4.1-avx512$(if $(filter windows,$(TARGET_OS)),.exe,),$(EXE))" EVALFILE="$(EVALFILE)"
+	$(MAKE) openbench ARCH_FLAGS="-mavx512f -mavx512bw -mavx512vl -mavx512dq -mbmi2 -mpopcnt" EXE="$(if $(filter SparkFish SparkFish.exe,$(EXE)),sparkfish-4.1-linux-avx512$(if $(filter windows,$(TARGET_OS)),.exe,),$(EXE))" EVALFILE="$(EVALFILE)" STATIC="$(STATIC)"
 
 sse41:
-	$(MAKE) openbench ARCH_FLAGS="-msse4.1 -mpopcnt -DVALKYRIE_NO_PEXT" EXE="$(if $(filter SparkFish SparkFish.exe,$(EXE)),sparkfish-4.1-sse41$(if $(filter windows,$(TARGET_OS)),.exe,),$(EXE))" EVALFILE="$(EVALFILE)"
+	$(MAKE) openbench ARCH_FLAGS="-msse4.1 -mpopcnt -DVALKYRIE_NO_PEXT" EXE="$(if $(filter SparkFish SparkFish.exe,$(EXE)),sparkfish-4.1-linux-sse41$(if $(filter windows,$(TARGET_OS)),.exe,),$(EXE))" EVALFILE="$(EVALFILE)" STATIC="$(STATIC)"
 
 macos-arm64:
 	$(MAKE) openbench CXX=clang++ CC=clang ARCH_FLAGS="-arch arm64" LTO=0 EXE="sparkfish-4.1-macos-arm64" EVALFILE="$(EVALFILE)"
@@ -132,7 +132,7 @@ macos-x64:
 	$(MAKE) openbench CXX=clang++ CC=clang ARCH_FLAGS="-arch x86_64 -mavx2 -mbmi2 -mpopcnt" LTO=0 EXE="sparkfish-4.1-macos-x86_64-avx2" EVALFILE="$(EVALFILE)"
 
 android-arm64:
-	$(MAKE) openbench ANDROID=1 ARCH_FLAGS="-march=armv8-a+simd" LTO=0 EXE="sparkfish-4.1-android-arm64" EVALFILE="$(EVALFILE)"
+	$(MAKE) openbench ANDROID=1 CXX="$(CXX)" CC="$(CC)" ARCH_FLAGS="-march=armv8-a+simd" LTO=0 EXE="sparkfish-4.1-android-arm64" EVALFILE="$(EVALFILE)"
 
 clean:
 	rm -f $(TB_OBJ) SparkFish SparkFish.exe sparkfish-4.1-*
