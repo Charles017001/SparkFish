@@ -1132,6 +1132,7 @@ struct EngineOptions {
     int64_t     move_overhead_ms = 200; // 网络通信与平台传输保护延迟（毫秒）
     std::string style = "Normal"; // 棋风预设：Normal / Aggressive / Solid
     int         contempt = 0;        // 藐视和棋分：默认 0，Aggressive 默认 35
+    int         anti_trade = 100;    // 拒兑子偏置倍率（0..200%，默认 100%，当 Contempt=0 时严格无偏置）
     int         uci_elo = 2721;      // 标称 Elo 等级分（供 GUI 自动填充显示）
     std::string syzygy_path = "<empty>";
     int         syzygy_probe_depth = 1;
@@ -1461,6 +1462,7 @@ private:
             << "option name MultiPV type spin default " << options_.multi_pv << " min 1 max 16\n"
             << "option name Style type combo default " << options_.style << " var Normal var Aggressive var Solid\n"
             << "option name Contempt type spin default " << options_.contempt << " min -100 max 100\n"
+            << "option name AntiTrade type spin default " << options_.anti_trade << " min 0 max 200\n"
             << "option name Ponder type check default " << (options_.ponder ? "true" : "false") << "\n"
             << "option name UCI_Chess960 type check default " << (options_.uci_chess960 ? "true" : "false") << "\n"
             << "option name UCI_ShowWDL type check default " << (options_.uci_show_wdl ? "true" : "false") << "\n"
@@ -1560,6 +1562,10 @@ private:
             if (c > 15)       options_.style = "Aggressive";
             else if (c < -5)  options_.style = "Solid";
             else              options_.style = "Normal";
+        }
+        else if (lname == "antitrade") {
+            const int at = std::clamp(std::stoi(value.empty() ? "100" : value), 0, 200);
+            options_.anti_trade = at;
         }
         else if (lname == "ponder") {
             options_.ponder = parse_bool_option(value);
@@ -1681,6 +1687,7 @@ private:
                             worker_limits.max_depth = std::min(search::kMaxPly - 2, max_depth + static_cast<int>(idx & 1U));
                             worker_limits.hard_time_ms = alloc.hard_time_ms;
                             worker_limits.contempt = options_.contempt;
+                            worker_limits.anti_trade = options_.anti_trade;
                             worker_limits.thread_id = static_cast<int>(idx + 1);
                             worker_limits.syzygy_probe_depth = options_.syzygy_probe_depth;
                             worker_limits.syzygy_50_move_rule = options_.syzygy_50_move_rule;
@@ -2056,6 +2063,7 @@ private:
             limits.soft_time_ms = alloc.soft_time_ms;
             limits.hard_time_ms = alloc.hard_time_ms;
             limits.contempt = options_.contempt;
+            limits.anti_trade = options_.anti_trade;
             limits.syzygy_probe_depth = options_.syzygy_probe_depth;
             limits.syzygy_50_move_rule = options_.syzygy_50_move_rule;
             limits.syzygy_probe_limit = options_.syzygy_probe_limit;
@@ -2119,7 +2127,8 @@ private:
                     search::SearchLimits sub_limits{};
                     sub_limits.max_depth    = std::max(1, d - 1);
                     sub_limits.hard_time_ms = alloc.hard_time_ms;
-                    sub_limits.contempt     = options_.contempt;
+                    sub_limits.contempt     = -options_.contempt; // 子节点轮到对手行棋，取反以保持根节点己方视角
+                    sub_limits.anti_trade   = options_.anti_trade;
                     sub_limits.syzygy_probe_depth  = options_.syzygy_probe_depth;
                     sub_limits.syzygy_50_move_rule = options_.syzygy_50_move_rule;
                     sub_limits.syzygy_probe_limit  = options_.syzygy_probe_limit;

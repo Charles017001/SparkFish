@@ -75,6 +75,7 @@ struct DatagenConfig {
     std::string out_path        = "sparkfish_datagen.binpack";
     std::string book_path       = "";
     std::string pgn_path        = "";
+    std::string syzygy_path     = "";   // 空 = 自动探测 endgame database / syzygy；"none" = 关闭
     std::string eval_file       = "";
     int         threads         = 7;
     uint64_t    nodes_per_move  = 5000;
@@ -86,19 +87,19 @@ struct DatagenConfig {
     int         book_max_plies  = 10;
     int         pgn_max_plies   = 16;
     int         random_plies    = 2;
-    int         opening_max_eval = 500; // 内部单位：开局后浅校验过滤阈值（放宽以提升开局非对称性与决胜率）
+    int         opening_max_eval = 500; // 内部单位：开局后浅校验过滤阈值
 
     // 严格安静局面筛选参数（未通过的步在着法链中保留走法但标 score = 32002 VALUE_NONE）
     int         min_ply         = 16;    // 跳过开局前 8 回合
-    int         max_score       = 10000; // 内部单位：保留完整高分残局尾部（仅过滤将杀分），对齐 SF binpack
-    int         max_eval_diff   = 0;     // 内部单位：0 = 关闭动静差硬切（对齐 SF 官方，保留深搜纠错信号）
+    int         max_score       = 30000; // 保留完整高分与 Syzygy TB 胜负分（仅过滤将杀分 >= kMateThreshold）
+    int         max_eval_diff   = 0;     // 0 = 关闭动静差硬切
     int         max_rule50      = 89;    // 跳过 rule50 >= 90 的死和磨步
-    int         min_pieces      = 3;     // 保留 3 子理论残局（2 子光王由 is_insufficient_material 终局）
+    int         min_pieces      = 3;     // 保留 3 子残局（2 子光王由 is_insufficient_material 终局）
 
-    // 对局裁胜/裁和加速参数（对齐官方 binpack 高分尾部与残局子力桶分布）
-    int         win_adj_score   = 2500; // 内部单位（完整覆盖 [1200, 3000) 大优/残局转化区间）
+    // 自然终局配置：默认完全关闭分值裁胜与分值裁和（0 = 禁用），打到将杀/逼和/50步/3次重复/子力不足/Syzygy 终局
+    int         win_adj_score   = 0;     // 0 = 关闭分值裁胜
     int         win_adj_plies   = 6;
-    int         draw_adj_ply    = 100;
+    int         draw_adj_ply    = 0;     // 0 = 关闭分值裁和
     int         draw_adj_score  = 10;
     int         draw_adj_plies  = 10;
     int         max_game_plies  = 400;
@@ -533,6 +534,7 @@ private:
         };
         ofs_.write(reinterpret_cast<const char*>(hdr), 8);
         ofs_.write(reinterpret_cast<const char*>(chunk_buf_.data()), static_cast<std::streamsize>(sz));
+        ofs_.flush();
         chunk_buf_.clear();
         bytes_written_.fetch_add(static_cast<uint64_t>(sz) + 8ULL, std::memory_order_relaxed);
         chunks_written_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -753,6 +755,7 @@ inline void print_datagen_help() {
         << "  --out <file.binpack>    Output .binpack file (default: sparkfish_datagen.binpack)\n"
         << "  --book <book.bin>       Polyglot .bin opening book (zero-RAM disk lookup)\n"
         << "  --pgn <suite.pgn>       PGN opening suite (e.g., 8moves_v3.pgn)\n"
+        << "  --syzygy <dir|none>     Syzygy TB directory (default: auto-detect 'endgame database')\n"
         << "  --evalfile <net.nnue>   Override embedded NNUE file\n"
         << "  --threads <N>           Worker threads (default: 7)\n"
         << "  --nodes <N>             Fixed search nodes per move (default: 5000)\n"
@@ -761,8 +764,8 @@ inline void print_datagen_help() {
         << "  --positions <N>         Stop after N quiet positions (0 = unlimited, default: 0)\n"
         << "  --random-plies <N>      Extra random legal plies after book/PGN (default: 2)\n"
         << "  --max-eval-diff <N>     Optional |search - static| <= N guard (0 = disabled, default: 0)\n"
-        << "  --win-adj <N>           Win adjudication score threshold (default: 2500)\n"
-        << "  --max-score <N>         Max recorded |score| (default: 10000)\n"
+        << "  --win-adj <N>           Optional win adjudication score (0 = disabled, default: 0)\n"
+        << "  --max-score <N>         Max recorded |score| (default: 30000)\n"
         << "  --min-ply <N>           Skip positions with ply < N (default: 16)\n"
         << "  --overwrite             Overwrite output file instead of appending\n"
         << "  --seed <N>              Base RNG seed (0 = auto)\n"
@@ -789,6 +792,8 @@ inline int run_datagen_cli(int argc, char* argv[]) {
             cfg.book_path = need_val("--book");
         } else if (arg == "--pgn") {
             cfg.pgn_path = need_val("--pgn");
+        } else if (arg == "--syzygy") {
+            cfg.syzygy_path = need_val("--syzygy");
         } else if (arg == "--evalfile") {
             cfg.eval_file = need_val("--evalfile");
         } else if (arg == "--threads") {
@@ -806,9 +811,9 @@ inline int run_datagen_cli(int argc, char* argv[]) {
         } else if (arg == "--max-eval-diff") {
             cfg.max_eval_diff = std::max(0, std::stoi(need_val("--max-eval-diff")));
         } else if (arg == "--win-adj") {
-            cfg.win_adj_score = std::max(400, std::stoi(need_val("--win-adj")));
+            cfg.win_adj_score = std::max(0, std::stoi(need_val("--win-adj")));
         } else if (arg == "--max-score") {
-            cfg.max_score = std::clamp(std::stoi(need_val("--max-score")), 500, 30000);
+            cfg.max_score = std::clamp(std::stoi(need_val("--max-score")), 500, search::kMateThreshold - 1);
         } else if (arg == "--min-ply") {
             cfg.min_ply = std::max(0, std::stoi(need_val("--min-ply")));
         } else if (arg == "--seed") {
@@ -861,9 +866,38 @@ inline int run_datagen_cli(int argc, char* argv[]) {
             + std::to_string(cfg.random_plies) + " random plies";
     }
 
+    // 加载 Syzygy 残局库（支持 --syzygy 指定或自动探测同目录 endgame database / syzygy）
+    std::string syzygy_desc = "disabled";
+    int tb_limit = 0;
+    if (cfg.syzygy_path != "none" && cfg.syzygy_path != "off") {
+        if (!cfg.syzygy_path.empty()) {
+            if (tb_init(cfg.syzygy_path.c_str()) && TB_LARGEST > 0) {
+                tb_limit = static_cast<int>(TB_LARGEST);
+                syzygy_desc = std::to_string(tb_limit) + "-men (" + cfg.syzygy_path + ")";
+            } else {
+                std::cerr << "[datagen] WARNING: Failed to load Syzygy TB from: " << cfg.syzygy_path << "\n";
+            }
+        } else {
+            const std::string exe_dir = uci::get_executable_directory();
+            for (const std::string& cand : {
+                exe_dir + "endgame database",
+                std::string("endgame database"),
+                exe_dir + "syzygy",
+                std::string("syzygy")
+            }) {
+                if (tb_init(cand.c_str()) && TB_LARGEST > 0) {
+                    tb_limit = static_cast<int>(TB_LARGEST);
+                    syzygy_desc = std::to_string(tb_limit) + "-men (" + cand + ")";
+                    break;
+                }
+            }
+        }
+    }
+
     BinpackWriter writer;
     if (!writer.open(cfg.out_path, cfg.append)) {
         std::cerr << "[datagen] Failed to open output .binpack: " << cfg.out_path << "\n";
+        if (tb_limit > 0) tb_free();
         return 1;
     }
 
@@ -881,6 +915,7 @@ inline int run_datagen_cli(int argc, char* argv[]) {
     std::cout << "=====================================================================\n"
               << "  SparkFish-261207L3 Native Self-Play Datagen (Delta-Chain .binpack)\n"
               << "  NNUE        : " << loaded_net << "\n"
+              << "  Syzygy TB   : " << syzygy_desc << "\n"
               << "  Output      : " << cfg.out_path << (cfg.append ? " (append)" : " (overwrite)") << "\n"
               << "  Openings    : " << opening_desc << "\n"
               << "  Threads/Hash: " << cfg.threads << " threads x " << cfg.hash_per_thread << " MB TT\n"
@@ -888,7 +923,8 @@ inline int run_datagen_cli(int argc, char* argv[]) {
               << "  Quiet Filter: ply>=" << cfg.min_ply
               << ", pieces>=" << cfg.min_pieces
               << ", !check, !cap/promo/gives_check, |score|<=" << cfg.max_score
-              << ", win_adj>=" << cfg.win_adj_score
+              << (cfg.win_adj_score > 0 ? (", win_adj>=" + std::to_string(cfg.win_adj_score)) : ", win_adj=off (full playout)")
+              << (cfg.draw_adj_ply > 0 ? (", draw_adj>=" + std::to_string(cfg.draw_adj_ply)) : ", draw_adj=off")
               << (cfg.max_eval_diff > 0 ? (", |search-static|<=" + std::to_string(cfg.max_eval_diff)) : ", diff_guard=off")
               << " (filtered -> VALUE_NONE=32002)\n"
               << "  Stop Safely : Press Ctrl+C or 'q' to finish active games & pack .binpack\n"
@@ -918,13 +954,13 @@ inline int run_datagen_cli(int argc, char* argv[]) {
         verify_limits.max_depth          = 12;
         verify_limits.max_nodes          = 2000;
         verify_limits.contempt           = 0;
-        verify_limits.syzygy_probe_limit = 0;
+        verify_limits.syzygy_probe_limit = tb_limit;
 
         search::SearchLimits move_limits{};
         move_limits.max_depth            = cfg.max_depth;
         move_limits.max_nodes            = cfg.nodes_per_move;
         move_limits.contempt             = 0;
-        move_limits.syzygy_probe_limit   = 0;
+        move_limits.syzygy_probe_limit   = tb_limit;
 
         while (!g_stop_requested.load(std::memory_order_acquire)) {
             if (cfg.max_games > 0 && games_done.load(std::memory_order_relaxed) >= cfg.max_games) {
@@ -1026,13 +1062,74 @@ inline int run_datagen_cli(int argc, char* argv[]) {
                     break;
                 }
 
-                const auto st = searcher.search_position(pos, move_limits, nullptr, true);
-                total_nodes.fetch_add(st.nodes, std::memory_order_relaxed);
-                total_plies_searched.fetch_add(1ULL, std::memory_order_relaxed);
+                Move bm = Move::null();
+                int  sc = 0;
+                bool tb_root_hit = false;
 
-                Move bm = st.best_move;
-                if (bm.is_none()) bm = legal[0];
-                const int sc = st.best_score;
+                // 若加载了 Syzygy 残局库且进入库内子力，根节点查 DTZ 走最优招（理论和棋直接判和，胜势按最优 DTZ 推进到将杀）
+                if (tb_limit > 0 &&
+                    pos.castling_rights() == CastlingRights::None &&
+                    pos.occupancy().popcount() <= tb_limit)
+                {
+                    unsigned tb_results[TB_MAX_MOVES]{};
+                    const unsigned ep_sq = (pos.ep_square() != Square::None) ? static_cast<unsigned>(sq_index(pos.ep_square())) : 0U;
+                    const unsigned tb_res = tb_probe_root(
+                        pos.pieces(Color::White).raw(),
+                        pos.pieces(Color::Black).raw(),
+                        (pos.pieces(Color::White, PieceType::King)   | pos.pieces(Color::Black, PieceType::King)).raw(),
+                        (pos.pieces(Color::White, PieceType::Queen)  | pos.pieces(Color::Black, PieceType::Queen)).raw(),
+                        (pos.pieces(Color::White, PieceType::Rook)   | pos.pieces(Color::Black, PieceType::Rook)).raw(),
+                        (pos.pieces(Color::White, PieceType::Bishop) | pos.pieces(Color::Black, PieceType::Bishop)).raw(),
+                        (pos.pieces(Color::White, PieceType::Knight) | pos.pieces(Color::Black, PieceType::Knight)).raw(),
+                        (pos.pieces(Color::White, PieceType::Pawn)   | pos.pieces(Color::Black, PieceType::Pawn)).raw(),
+                        static_cast<unsigned>(pos.halfmove_clock()),
+                        0U,
+                        ep_sq,
+                        pos.side_to_move() == Color::White,
+                        tb_results);
+
+                    if (tb_res != TB_RESULT_FAILED && tb_res != TB_RESULT_CHECKMATE && tb_res != TB_RESULT_STALEMATE) {
+                        const unsigned wdl_val = TB_GET_WDL(tb_res);
+                        if (wdl_val == TB_DRAW || wdl_val == TB_CURSED_WIN || wdl_val == TB_BLESSED_LOSS) {
+                            white_result = 0;
+                            game_finished = true;
+                            break;
+                        }
+                        const Square from_sq = static_cast<Square>(TB_GET_FROM(tb_res));
+                        const Square to_sq   = static_cast<Square>(TB_GET_TO(tb_res));
+                        const unsigned promo = TB_GET_PROMOTES(tb_res);
+                        for (size_t li = 0; li < legal.size(); ++li) {
+                            const Move lm = legal[li];
+                            if (lm.from_sq() == from_sq && lm.to_sq() == to_sq) {
+                                if (promo == 0 && !lm.is_promotion()) { bm = lm; break; }
+                                if (promo != 0 && lm.is_promotion()) {
+                                    const PieceType pt = lm.promotion_type();
+                                    if ((promo == TB_PROMOTES_QUEEN  && pt == PieceType::Queen)  ||
+                                        (promo == TB_PROMOTES_ROOK   && pt == PieceType::Rook)   ||
+                                        (promo == TB_PROMOTES_BISHOP && pt == PieceType::Bishop) ||
+                                        (promo == TB_PROMOTES_KNIGHT && pt == PieceType::Knight))
+                                    {
+                                        bm = lm; break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!bm.is_none()) {
+                            sc = (wdl_val == TB_WIN) ? search::kTbWinScore : -search::kTbWinScore;
+                            total_plies_searched.fetch_add(1ULL, std::memory_order_relaxed);
+                            tb_root_hit = true;
+                        }
+                    }
+                }
+
+                if (!tb_root_hit) {
+                    const auto st = searcher.search_position(pos, move_limits, nullptr, true);
+                    total_nodes.fetch_add(st.nodes, std::memory_order_relaxed);
+                    total_plies_searched.fetch_add(1ULL, std::memory_order_relaxed);
+                    bm = st.best_move;
+                    if (bm.is_none()) bm = legal[0];
+                    sc = st.best_score;
+                }
 
                 // 严格安静局面筛选（拆开统计基础战术过滤 vs 动静差过滤）
                 bool pass_basic = (ply >= cfg.min_ply) &&
@@ -1040,6 +1137,7 @@ inline int run_datagen_cli(int argc, char* argv[]) {
                                   !bm.is_capture() &&
                                   !bm.is_promotion() &&
                                   !bm.is_en_passant() &&
+                                  (std::abs(sc) < search::kMateThreshold) &&
                                   (std::abs(sc) <= cfg.max_score) &&
                                   (static_cast<int>(pos.halfmove_clock()) <= cfg.max_rule50) &&
                                   (pos.occupancy().popcount() >= cfg.min_pieces);
@@ -1078,14 +1176,14 @@ inline int run_datagen_cli(int argc, char* argv[]) {
                 rec.is_quiet = keep;
                 game_chain.push_back(rec);
 
-                // 裁胜/裁和判断
+                // 裁胜/裁和判断（默认 win_adj_score=0 / draw_adj_ply=0 全关闭，仅按自然规则与将杀终局）
                 const int white_sc = (pos.side_to_move() == Color::White) ? sc : -sc;
                 if (std::abs(sc) >= search::kMateThreshold) {
                     white_result = (white_sc > 0) ? 1 : -1;
                     game_finished = true;
                     break;
                 }
-                if (std::abs(white_sc) >= cfg.win_adj_score) {
+                if (cfg.win_adj_score > 0 && std::abs(white_sc) >= cfg.win_adj_score) {
                     const int cur_side = (white_sc > 0) ? 1 : -1;
                     if (cur_side == win_adj_side) {
                         ++win_adj_streak;
@@ -1103,7 +1201,7 @@ inline int run_datagen_cli(int argc, char* argv[]) {
                     win_adj_streak = 0;
                 }
 
-                if (ply >= cfg.draw_adj_ply && std::abs(white_sc) <= cfg.draw_adj_score &&
+                if (cfg.draw_adj_ply > 0 && ply >= cfg.draw_adj_ply && std::abs(white_sc) <= cfg.draw_adj_score &&
                     pos.occupancy().popcount() <= 24) {
                     ++draw_adj_streak;
                     if (draw_adj_streak >= cfg.draw_adj_plies) {
@@ -1210,6 +1308,9 @@ inline int run_datagen_cli(int argc, char* argv[]) {
     }
 
     writer.close();
+    if (tb_limit > 0) {
+        tb_free();
+    }
 
     const double total_sec = std::max(0.001, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
     const uint64_t final_g  = games_done.load(std::memory_order_relaxed);

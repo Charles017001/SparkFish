@@ -621,6 +621,7 @@ struct StateInfo {
     CastlingRights castling        = CastlingRights::None;
     Square         ep_square       = Square::None;
     uint16_t       halfmove_clock  = 0;
+    uint16_t       plies_from_null = 0;
     Piece          captured_piece  = Piece::None;
     uint64_t       zobrist_key     = 0ULL;
     uint64_t       pawn_key        = 0ULL;
@@ -655,9 +656,10 @@ public:
         castling_rook_sq_.fill(Square::None);
         castling_path_.fill(Bitboard(0ULL));
         castling_mask_.fill(0x0FU);
-        ep_square_    = Square::None;
-        halfmove_clk_ = 0;
-        fullmove_num_ = 1;
+        ep_square_       = Square::None;
+        halfmove_clk_    = 0;
+        plies_from_null_ = 0;
+        fullmove_num_    = 1;
         zobrist_key_ = zobrist::kKeys.castling[0];
         pawn_key_ = 0ULL;
         non_pawn_key_.fill(0ULL);
@@ -835,6 +837,7 @@ public:
         int hm = 0, fm = 1;
         if (iss >> hm) {
             temp.halfmove_clk_ = static_cast<uint16_t>(std::max(0, hm));
+            temp.plies_from_null_ = temp.halfmove_clk_;
             if (iss >> fm) {
                 temp.fullmove_num_ = static_cast<uint16_t>(std::max(1, fm));
             }
@@ -984,6 +987,7 @@ public:
         st.castling        = castling_;
         st.ep_square       = ep_square_;
         st.halfmove_clock  = halfmove_clk_;
+        st.plies_from_null = plies_from_null_;
         st.captured_piece  = Piece::None;
         st.zobrist_key     = zobrist_key_;
         if (history_size_ < kMaxHistory) {
@@ -997,16 +1001,18 @@ public:
         }
 
         ++halfmove_clk_;
+        plies_from_null_ = 0;
         side_to_move_ = ~side_to_move_;
         zobrist_key_ ^= zobrist::kKeys.side_to_move;
     }
 
     void undo_null_move(const StateInfo& st) noexcept {
-        side_to_move_ = ~side_to_move_;
-        castling_     = st.castling;
-        ep_square_    = st.ep_square;
-        halfmove_clk_ = st.halfmove_clock;
-        zobrist_key_ = st.zobrist_key;
+        side_to_move_    = ~side_to_move_;
+        castling_        = st.castling;
+        ep_square_       = st.ep_square;
+        halfmove_clk_    = st.halfmove_clock;
+        plies_from_null_ = st.plies_from_null;
+        zobrist_key_     = st.zobrist_key;
         if (history_size_ > 0) {
             --history_size_;
         }
@@ -1019,6 +1025,7 @@ public:
         st.castling        = castling_;
         st.ep_square       = ep_square_;
         st.halfmove_clock  = halfmove_clk_;
+        st.plies_from_null = plies_from_null_;
         st.captured_piece  = Piece::None;
         st.zobrist_key     = zobrist_key_;
         st.pawn_key        = pawn_key_;
@@ -1045,12 +1052,13 @@ public:
             ep_square_ = Square::None;
         }
 
-        // 3. 更新 50 回合计数与全回合数
+        // 3. 更新 50 回合计数、空步距与全回合数
         if (piece_type(moved) == PieceType::Pawn || m.is_capture()) {
             halfmove_clk_ = 0;
         } else {
             ++halfmove_clk_;
         }
+        ++plies_from_null_;
         if (us == Color::Black) {
             ++fullmove_num_;
         }
@@ -1176,6 +1184,7 @@ public:
         castling_        = st.castling;
         ep_square_       = st.ep_square;
         halfmove_clk_    = st.halfmove_clock;
+        plies_from_null_ = st.plies_from_null;
         zobrist_key_     = st.zobrist_key;
         pawn_key_        = st.pawn_key;
         non_pawn_key_[0] = st.non_pawn_key[0];
@@ -1210,9 +1219,10 @@ public:
     // 1. 若在搜索树内 (i <= ply) 遇到相同局面，2 次即构成循环（和棋）
     // 2. 若在对局历史中 (i > ply)，必须此前已出现至少 2 次（本步为第 3 次），才构成三次重复和棋！
     [[nodiscard]] bool is_repetition_draw(int ply) const noexcept {
-        if (halfmove_clk_ < 4) return false;
+        const int max_dist = std::min<int>(halfmove_clk_, plies_from_null_);
+        if (max_dist < 4) return false;
         const size_t valid_len = std::min(history_size_, kMaxHistory);
-        const int end = std::min<int>(halfmove_clk_, static_cast<int>(valid_len));
+        const int end = std::min<int>(max_dist, static_cast<int>(valid_len));
         int past_game_count = 0;
         if (history_size_ <= kMaxHistory) {
             for (int i = 4; i <= end; i += 2) {
@@ -1310,12 +1320,16 @@ public:
     [[nodiscard]] constexpr Bitboard castling_path(size_t idx) const noexcept { return castling_path_[idx]; }
     [[nodiscard]] constexpr Square ep_square() const noexcept { return ep_square_; }
     [[nodiscard]] constexpr uint16_t halfmove_clock() const noexcept { return halfmove_clk_; }
+    [[nodiscard]] constexpr uint16_t plies_from_null() const noexcept { return plies_from_null_; }
     [[nodiscard]] constexpr uint16_t fullmove_number() const noexcept { return fullmove_num_; }
     [[nodiscard]] constexpr uint64_t zobrist_key() const noexcept { return zobrist_key_; }
     [[nodiscard]] constexpr uint64_t pawn_key() const noexcept { return pawn_key_; }
     [[nodiscard]] constexpr uint64_t non_pawn_key(Color c) const noexcept {
         return non_pawn_key_[static_cast<size_t>(c)];
     }
+    [[nodiscard]] constexpr size_t history_size() const noexcept { return history_size_; }
+    [[nodiscard]] constexpr uint64_t history_key_at(size_t idx) const noexcept { return history_keys_[idx]; }
+    static constexpr size_t kMaxHistoryCapacity = 1024;
 
 private:
     static constexpr size_t kMaxHistory = 1024;
@@ -1329,6 +1343,7 @@ private:
     Square                  ep_square_ = Square::None;
     bool                    chess960_ = false;
     uint16_t                halfmove_clk_ = 0;
+    uint16_t                plies_from_null_ = 0;
     uint16_t                fullmove_num_ = 1;
     uint64_t                zobrist_key_ = 0ULL;
     uint64_t                pawn_key_ = 0ULL;
