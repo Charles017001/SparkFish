@@ -1900,8 +1900,6 @@ private:
         Piece               moved_piece = Piece::None;
         Move                excluded_move = Move::null();
         nnue::DirtyFeatures dirty{};
-        uint8_t             next_state_w = 0;
-        uint8_t             next_state_b = 0;
     };
 
     struct SearchContext {
@@ -1921,31 +1919,27 @@ private:
             bool need_refresh = false;
             while (anc > 0 && !ctx_->acc_stack[static_cast<size_t>(anc)].computed_white) {
                 --anc;
-                const auto& ns = ctx_->node_stack[static_cast<size_t>(anc)];
-                if (ns.dirty.white_king_moved) {
-                    need_refresh = true;
-                    break;
-                }
-            }
-            if (!need_refresh && ctx_->acc_stack[static_cast<size_t>(anc)].computed_white && (ply - anc) <= 8) {
-                const int anc_sb = ctx_->acc_stack[static_cast<size_t>(anc)].white_bucket / nnue::kNumKingBuckets;
-                for (int k = anc; k < ply; ++k) {
-                    if (static_cast<int>(ctx_->node_stack[static_cast<size_t>(k)].next_state_w) != anc_sb) {
+                const auto& df = ctx_->node_stack[static_cast<size_t>(anc)].dirty;
+                if (df.white_king_moved) {
+                    if (df.num_removed == 0 || df.num_added == 0 ||
+                        nnue::king_bucket_changed(Color::White, df.removed[0].sq, df.added[0].sq))
+                    {
                         need_refresh = true;
                         break;
                     }
                 }
-                if (!need_refresh) {
-                    for (int k = anc; k < ply; ++k) {
-                        const auto& src = ctx_->acc_stack[static_cast<size_t>(k)];
-                        auto& dst = ctx_->acc_stack[static_cast<size_t>(k + 1)];
-                        dst.white_king_sq = src.white_king_sq;
-                        dst.white_bucket = src.white_bucket;
-                        dst.computed_white = true;
-                        evaluator_->apply_delta_perspective(
-                            Color::White, src.white_king_sq, src.white_bucket,
-                            ctx_->node_stack[static_cast<size_t>(k)].dirty, src.white, dst.white);
-                    }
+            }
+            if (!need_refresh && ctx_->acc_stack[static_cast<size_t>(anc)].computed_white && (ply - anc) <= 8) {
+                for (int k = anc; k < ply; ++k) {
+                    const auto& src = ctx_->acc_stack[static_cast<size_t>(k)];
+                    auto& dst = ctx_->acc_stack[static_cast<size_t>(k + 1)];
+                    const auto& df = ctx_->node_stack[static_cast<size_t>(k)].dirty;
+                    dst.white_king_sq  = df.white_king_moved ? df.added[0].sq : src.white_king_sq;
+                    dst.white_bucket   = src.white_bucket;
+                    dst.computed_white = true;
+                    evaluator_->apply_delta_perspective(
+                        Color::White, src.white_king_sq, src.white_bucket,
+                        df, src.white, dst.white);
                 }
             }
             else {
@@ -1960,31 +1954,27 @@ private:
             bool need_refresh = false;
             while (anc > 0 && !ctx_->acc_stack[static_cast<size_t>(anc)].computed_black) {
                 --anc;
-                const auto& ns = ctx_->node_stack[static_cast<size_t>(anc)];
-                if (ns.dirty.black_king_moved) {
-                    need_refresh = true;
-                    break;
-                }
-            }
-            if (!need_refresh && ctx_->acc_stack[static_cast<size_t>(anc)].computed_black && (ply - anc) <= 8) {
-                const int anc_sb = ctx_->acc_stack[static_cast<size_t>(anc)].black_bucket / nnue::kNumKingBuckets;
-                for (int k = anc; k < ply; ++k) {
-                    if (static_cast<int>(ctx_->node_stack[static_cast<size_t>(k)].next_state_b) != anc_sb) {
+                const auto& df = ctx_->node_stack[static_cast<size_t>(anc)].dirty;
+                if (df.black_king_moved) {
+                    if (df.num_removed == 0 || df.num_added == 0 ||
+                        nnue::king_bucket_changed(Color::Black, df.removed[0].sq, df.added[0].sq))
+                    {
                         need_refresh = true;
                         break;
                     }
                 }
-                if (!need_refresh) {
-                    for (int k = anc; k < ply; ++k) {
-                        const auto& src = ctx_->acc_stack[static_cast<size_t>(k)];
-                        auto& dst = ctx_->acc_stack[static_cast<size_t>(k + 1)];
-                        dst.black_king_sq = src.black_king_sq;
-                        dst.black_bucket = src.black_bucket;
-                        dst.computed_black = true;
-                        evaluator_->apply_delta_perspective(
-                            Color::Black, src.black_king_sq, src.black_bucket,
-                            ctx_->node_stack[static_cast<size_t>(k)].dirty, src.black, dst.black);
-                    }
+            }
+            if (!need_refresh && ctx_->acc_stack[static_cast<size_t>(anc)].computed_black && (ply - anc) <= 8) {
+                for (int k = anc; k < ply; ++k) {
+                    const auto& src = ctx_->acc_stack[static_cast<size_t>(k)];
+                    auto& dst = ctx_->acc_stack[static_cast<size_t>(k + 1)];
+                    const auto& df = ctx_->node_stack[static_cast<size_t>(k)].dirty;
+                    dst.black_king_sq  = df.black_king_moved ? df.added[0].sq : src.black_king_sq;
+                    dst.black_bucket   = src.black_bucket;
+                    dst.computed_black = true;
+                    evaluator_->apply_delta_perspective(
+                        Color::Black, src.black_king_sq, src.black_bucket,
+                        df, src.black, dst.black);
                 }
             }
             else {
@@ -2309,8 +2299,6 @@ private:
             child_acc.computed_white = false;
             child_acc.computed_black = false;
             ctx_->node_stack[static_cast<size_t>(ply)].dirty = nnue::extract_dirty_features(us, moved, m, st);
-            ctx_->node_stack[static_cast<size_t>(ply)].next_state_w = static_cast<uint8_t>(pos.k32h3_state_block(Color::White));
-            ctx_->node_stack[static_cast<size_t>(ply)].next_state_b = static_cast<uint8_t>(pos.k32h3_state_block(Color::Black));
 
             ctx_->node_stack[static_cast<size_t>(ply)].current_move = m;
             ctx_->node_stack[static_cast<size_t>(ply)].moved_piece  = moved;
@@ -2624,8 +2612,6 @@ private:
                     ctx_->acc_stack[ply_idx + 1].computed_white = false;
                     ctx_->acc_stack[ply_idx + 1].computed_black = false;
                     ctx_->node_stack[ply_idx].dirty = nnue::DirtyFeatures{};
-                    ctx_->node_stack[ply_idx].next_state_w = static_cast<uint8_t>(pos.k32h3_state_block(Color::White));
-                    ctx_->node_stack[ply_idx].next_state_b = static_cast<uint8_t>(pos.k32h3_state_block(Color::Black));
 
                     ctx_->node_stack[ply_idx].current_move = Move::null();
                     ctx_->node_stack[ply_idx].moved_piece = Piece::None;
@@ -2697,8 +2683,6 @@ private:
                     child_acc.computed_white = false;
                     child_acc.computed_black = false;
                     ctx_->node_stack[ply_idx].dirty = nnue::extract_dirty_features(prob_us, prob_moved, pm, prob_st);
-                    ctx_->node_stack[ply_idx].next_state_w = static_cast<uint8_t>(pos.k32h3_state_block(Color::White));
-                    ctx_->node_stack[ply_idx].next_state_b = static_cast<uint8_t>(pos.k32h3_state_block(Color::Black));
                     ctx_->node_stack[ply_idx].current_move = pm;
                     ctx_->node_stack[ply_idx].moved_piece = prob_moved;
                     ctx_->node_stack[ply_idx].reduction = 0;
@@ -3000,8 +2984,6 @@ private:
             child_acc.computed_white = false;
             child_acc.computed_black = false;
             ctx_->node_stack[ply_idx].dirty = nnue::extract_dirty_features(us, moved, m, st);
-            ctx_->node_stack[ply_idx].next_state_w = static_cast<uint8_t>(pos.k32h3_state_block(Color::White));
-            ctx_->node_stack[ply_idx].next_state_b = static_cast<uint8_t>(pos.k32h3_state_block(Color::Black));
             const uint64_t root_nodes_before = is_root ? stats_.nodes : 0ULL;
 
             ctx_->node_stack[ply_idx].current_move = m;

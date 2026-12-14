@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       evalfile_url:
-        description: "Direct download URL for NNUE weights (SparkfishV4.nnue). Leave empty to build without embedded NNUE."
+        description: "Direct download URL for Bullet 1.0 NNUE weights (LiteFishnet-121426.bin, 25,200,656 or 25,200,704 bytes). Leave empty to build without embedded NNUE."
         required: false
-        default: "https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v5/SparkfishV4.nnue"
+        default: ""
 
 jobs:
   build-macos:
@@ -43,17 +43,21 @@ jobs:
           EVALFILE_PATH=""
           if [ -n "$EVALFILE_URL" ]; then
             echo "Downloading NNUE from: $EVALFILE_URL"
-            curl -fL --retry 3 --retry-delay 5 "$EVALFILE_URL" -o SparkfishV4.nnue
-            if [ "$(stat -f%z SparkfishV4.nnue)" -le 1048576 ]; then
-              echo "::error::Downloaded NNUE file is unexpectedly small (<= 1 MB)."
+            curl -fL --retry 3 --retry-delay 5 "$EVALFILE_URL" -o LiteFishnet-121426.bin
+            SZ="$(stat -f%z LiteFishnet-121426.bin)"
+            if [ "$SZ" -ne 25200656 ] && [ "$SZ" -ne 25200704 ]; then
+              echo "::error::Downloaded NNUE size ($SZ bytes) does not match Bullet 1.0 expected size (25200656 or 25200704 bytes)."
               exit 1
             fi
-            EVALFILE_PATH="SparkfishV4.nnue"
+            EVALFILE_PATH="LiteFishnet-121426.bin"
           else
-            for cand in "SparkfishV4.nnue" "src/SparkfishV4.nnue"; do
-              if [ -f "$cand" ] && [ "$(stat -f%z "$cand")" -gt 1048576 ]; then
-                EVALFILE_PATH="$cand"
-                break
+            for cand in "LiteFishnet-121426.bin" "src/LiteFishnet-121426.bin" "SparkfishV4.nnue" "src/SparkfishV4.nnue"; do
+              if [ -f "$cand" ]; then
+                SZ="$(stat -f%z "$cand")"
+                if [ "$SZ" -eq 25200656 ] || [ "$SZ" -eq 25200704 ]; then
+                  EVALFILE_PATH="$cand"
+                  break
+                fi
               fi
             done
           fi
@@ -81,7 +85,7 @@ jobs:
         if: ${{ matrix.can_run }}
         run: |
           set -euo pipefail
-          rm -f SparkfishV4.nnue
+          rm -f LiteFishnet-121426.bin SparkfishV4.nnue
           OUT=$(printf "uci\nisready\nquit\n" | "./${{ matrix.artifact }}")
           echo "$OUT"
           if [ "$HAS_EMBEDDED_NNUE" = "true" ]; then

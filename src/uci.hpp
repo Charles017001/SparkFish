@@ -1187,9 +1187,9 @@ public:
         }
 
         // Print startup banner with engine identity and NNUE load status
-        out_ << "SparkFish-261207L3 by SparkFish Team\n";
+        out_ << "SparkFish-261214L5 by SparkFish Team\n";
         if (shared_evaluator_->is_network_loaded()) {
-            out_ << "info string NNUE: \"" << options_.eval_file << "\" loaded and verified (69,278,980 bytes)\n";
+            out_ << "info string NNUE: \"" << options_.eval_file << "\" loaded and verified (" << nnue::kExpectedFileSize << " bytes)\n";
         }
         else {
             out_ << "info string CRITICAL WARNING: SparkfishV4.nnue NOT FOUND! Engine is running on DUMMY test weights!\n";
@@ -1443,7 +1443,7 @@ private:
     void cmd_isready() {
         std::lock_guard<std::mutex> lock(io_mutex_);
         if (shared_evaluator_->is_network_loaded()) {
-            out_ << "info string NNUE file: \"" << options_.eval_file << "\" loaded and verified (69,278,980 bytes)\n";
+            out_ << "info string NNUE file: \"" << options_.eval_file << "\" loaded and verified (" << nnue::kExpectedFileSize << " bytes)\n";
         } else {
             out_ << "info string CRITICAL WARNING: SparkfishV4 NOT FOUND! Engine is running on DUMMY test weights!\n";
         }
@@ -1452,7 +1452,7 @@ private:
 
     void cmd_uci() {
         std::lock_guard<std::mutex> lock(io_mutex_);
-        out_ << "id name SparkFish-261207L3\n"
+        out_ << "id name SparkFish-261214L5\n"
             << "id author SparkFish Team\n"
             << "option name UCI_Elo type spin default " << options_.uci_elo << " min 1350 max 3200\n"
             << "option name Hash type spin default " << options_.hash_mb << " min 1 max 262144\n"
@@ -1630,7 +1630,7 @@ private:
                 if (ok) options_.eval_file = "<embedded>";
                 std::lock_guard<std::mutex> lock(io_mutex_);
                 out_ << "info string NNUE EvalFile \"<embedded>\" "
-                    << (ok ? "loaded (69,278,980 bytes verified)" : "not available")
+                    << (ok ? ("loaded (" + std::to_string(nnue::kExpectedFileSize) + " bytes verified)") : "not available")
                     << "\n" << std::flush;
             }
             else {
@@ -1638,7 +1638,7 @@ private:
                 if (ok) options_.eval_file = value;
                 std::lock_guard<std::mutex> lock(io_mutex_);
                 out_ << "info string NNUE EvalFile \"" << value << "\" "
-                    << (ok ? "loaded (69,278,980 bytes verified)" : "failed to load")
+                    << (ok ? ("loaded (" + std::to_string(nnue::kExpectedFileSize) + " bytes verified)") : "failed to load")
                     << "\n" << std::flush;
             }
         }

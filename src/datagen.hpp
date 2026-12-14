@@ -749,7 +749,7 @@ struct PgnOpeningSuite {
 
 inline void print_datagen_help() {
     std::cout
-        << "SparkFish-261207L3 Built-in Datagen (--datagen)\n"
+        << "SparkFish-261214L5 Built-in Datagen (--datagen)\n"
         << "Usage: SparkFish_AVX2.exe --datagen [options]\n"
         << "Options:\n"
         << "  --out <file.binpack>    Output .binpack file (default: sparkfish_datagen.binpack)\n"
@@ -913,7 +913,7 @@ inline int run_datagen_cli(int argc, char* argv[]) {
         : static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
 
     std::cout << "=====================================================================\n"
-              << "  SparkFish-261207L3 Native Self-Play Datagen (Delta-Chain .binpack)\n"
+              << "  SparkFish-261214L5 Native Self-Play Datagen (Delta-Chain .binpack)\n"
               << "  NNUE        : " << loaded_net << "\n"
               << "  Syzygy TB   : " << syzygy_desc << "\n"
               << "  Output      : " << cfg.out_path << (cfg.append ? " (append)" : " (overwrite)") << "\n"

@@ -1,8 +1,9 @@
 /**
  * @file nnue.hpp
- * @brief SparkFish C++20 Chess Engine - K32H3 1024x2 NNUE Evaluation Network,
- *        69,278,980-Byte Binary Loader, Dual-Perspective Incremental Accumulator,
- *        Pairwise Clipped-ReLU (>> 9), 4-Bucket LayerStacks (fc_0/fc_1/fc_2 + l1_skip).
+ * @brief SparkFish C++20 Chess Engine - Bullet 1.0 NNUE Evaluation Network:
+ *        (768 x 16 Horizontally Mirrored King Buckets) -> 1024 (SCReLU) x 2 -> 1 x 8,
+ *        Raw/64B-Padded Binary Loader (25,200,656 / 25,200,704 B), Dual-Perspective
+ *        Incremental Accumulator & FinnyTable, and Endgame Scale Factor System.
  * @standard C++20 (-std=c++20 / /std:c++20)
  * @license GNU Affero General Public License v3.0 (AGPL-3.0)
  */
@@ -98,38 +99,82 @@ __asm__(
 namespace valkyrie::nnue {
 
 // ============================================================================
-// 1. Network Topology Constants, Magic & Hash Checksums (69,278,980-byte K32H3 1024x2 network)
+// 1. Network Topology Constants & Bullet 1.0 Feature Indexing (768x16hm -> 1024x2 -> 1x8)
 // ============================================================================
 
-    inline constexpr uint32_t kVersion = 0x6A448AFAU;
-    inline constexpr uint32_t kFeatureHash = 0xAB005CEFU;
-    inline constexpr uint32_t kFtHash = 0xAB0054EFU; // kFeatureHash ^ (1024 * 2) -> 0xAB005CEF ^ 2048
-    inline constexpr uint32_t kFcHash = 0x63336A4AU;
-    inline constexpr uint32_t kNetHash = 0xC8333EA5U; // kFtHash ^ kFcHash -> 0xAB0054EF ^ 0x63336A4A
+inline constexpr size_t  kNumInputBuckets  = 16;
+inline constexpr size_t  kFtInputDims      = kNumInputBuckets * 768; // 12,288
+inline constexpr size_t  kFtHalfDims       = 1024;
+inline constexpr size_t  kNumOutputBuckets = 8;
 
-    inline constexpr size_t kFtInputDims = 67584;       // K32H3: 96 buckets x 11 planes x 64 squares
-    inline constexpr size_t kFtHalfDims = 1024;        // Single-perspective feature transformer output dimensions
-    inline constexpr size_t kFtPairwiseOut = 512;         // Single-perspective pairwise product output dimensions (1024 / 2)
-    inline constexpr size_t kFc0InDims = 1024;        // Us(512) + Them(512) concatenation
-    inline constexpr size_t kFc0OutDims = 16;          // fc_0 output dimensions
-    inline constexpr size_t kFc1InDims = 32;          // [ (fc0_out^2) >> 7, fc0_out ] dual-activation concatenation (16 * 2)
-    inline constexpr size_t kFc1OutDims = 32;          // fc_1 output dimensions
-    inline constexpr size_t kFc2InDims = 96;          // fc_0 dual-activation (32) + fc_1 dual-activation (64) residual concatenation = 96
-    inline constexpr size_t kNumLsBuckets = 4;           // 4 material buckets (LayerStacks)
+inline constexpr int32_t kQA        = 255;
+inline constexpr int32_t kQB        = 64;
+inline constexpr int64_t kEvalScale = 400;
 
-    inline constexpr size_t kExpectedFileSize = 69278980ULL; // Exact byte size for K32H3 1024x2 network
-inline constexpr double kNnue2Score       = 600.0;
+// Exact raw payload size (ft_weights + ft_biases + out_weights + out_biases)
+inline constexpr size_t kRawFileSize =
+    (kFtInputDims * kFtHalfDims + kFtHalfDims + kNumOutputBuckets * (2 * kFtHalfDims) + kNumOutputBuckets) * sizeof(int16_t);
+// Bullet 1.0 to_quantised_buffer(..., pad=true) pads the file tail to a 64-byte boundary (+48 B)
+inline constexpr size_t kPaddedFileSize   = ((kRawFileSize + 63ULL) / 64ULL) * 64ULL;
+inline constexpr size_t kExpectedFileSize = kRawFileSize;
 
-// Quantization scaling factors (matching PyTorch trainer layer_stacks.py)
-inline constexpr int32_t kFc0WeightShift = 7;     // fc_0 output >> 7 (weight scale 128)
-inline constexpr int32_t kFc1WeightShift = 6;     // fc_1 output >> 6 (weight scale 64)
-inline constexpr int32_t kSkipScaleShift = 7;     // l1_skip (scale 128) << 7 aligned to fc2_sum (scale 16384)
-inline constexpr int64_t kOutputScale    = 16384; // 128 * 128 = 16,384
-inline constexpr int64_t kNnue2ScoreInt  = 600;   // Internal eval score = (combined * 600) / 16384 (UCI centipawn normalization is performed in uci.hpp)
+static_assert(kRawFileSize == 25200656ULL, "Unexpected Bullet 1.0 raw network size");
+static_assert(kPaddedFileSize == 25200704ULL, "Unexpected Bullet 1.0 padded network size");
 
-// Select LayerStack bucket [0..3] dynamically by total piece count
-[[nodiscard]] constexpr int select_layer_stack_bucket(int piece_count) noexcept {
-    return std::clamp((piece_count - 1) / 8, 0, 3);
+// 32-square half-board king bucket layout (expanded across files as [0,1,2,3,3,2,1,0])
+inline constexpr std::array<int, 32> kBucketLayout32 = {
+     0,  1,  2,  3,
+     4,  5,  6,  7,
+     8,  8,  9,  9,
+    10, 10, 11, 11,
+    12, 12, 13, 13,
+    12, 12, 13, 13,
+    14, 14, 15, 15,
+    14, 14, 15, 15,
+};
+
+// Horizontal mirror mask matching Bullet ChessBucketsMirrored (flip files when king file > 3)
+[[nodiscard]] constexpr uint8_t bullet_h_flip(Color perspective, Square ksq) noexcept {
+    const uint8_t rel_ksq = (perspective == Color::White)
+        ? sq_index(ksq)
+        : static_cast<uint8_t>(sq_index(ksq) ^ 56U);
+    return ((rel_ksq & 7U) > 3U) ? 7U : 0U;
+}
+
+// Compute king input bucket [0..15] for the given perspective
+[[nodiscard]] constexpr int bullet_king_bucket(Color perspective, Square ksq) noexcept {
+    const uint8_t rel_ksq = (perspective == Color::White)
+        ? sq_index(ksq)
+        : static_cast<uint8_t>(sq_index(ksq) ^ 56U);
+    const uint8_t h_flip = ((rel_ksq & 7U) > 3U) ? 7U : 0U;
+    return kBucketLayout32[static_cast<size_t>((rel_ksq >> 3U) * 4U + ((rel_ksq ^ h_flip) & 3U))];
+}
+
+// Return true iff a king move changes either the input bucket or the horizontal mirror orientation
+[[nodiscard]] constexpr bool king_bucket_changed(Color perspective, Square old_ksq, Square new_ksq) noexcept {
+    return bullet_h_flip(perspective, old_ksq) != bullet_h_flip(perspective, new_ksq) ||
+           bullet_king_bucket(perspective, old_ksq) != bullet_king_bucket(perspective, new_ksq);
+}
+
+// Compute Bullet 1.0 ChessBucketsMirrored feature index in [0..12287]
+[[nodiscard]] constexpr int bullet_feature_index(Color perspective, Square ksq, int bucket, Piece p, Square sq) noexcept {
+    assert(p != Piece::None && ksq != Square::None && sq != Square::None);
+    assert(bucket >= 0 && bucket < static_cast<int>(kNumInputBuckets));
+
+    const uint8_t h_flip = bullet_h_flip(perspective, ksq);
+    const uint8_t rel_sq = static_cast<uint8_t>(
+        ((perspective == Color::White) ? sq_index(sq) : static_cast<uint8_t>(sq_index(sq) ^ 56U)) ^ h_flip);
+    const int color_offset = (piece_color(p) == perspective) ? 0 : 384;
+    const int pt = static_cast<int>(piece_type(p));
+    const int idx = bucket * 768 + color_offset + pt * 64 + static_cast<int>(rel_sq);
+
+    assert(idx >= 0 && idx < static_cast<int>(kFtInputDims));
+    return idx;
+}
+
+// Select output bucket [0..7] matching Bullet MaterialCount::<8>
+[[nodiscard]] constexpr int select_output_bucket(int piece_count) noexcept {
+    return std::clamp((piece_count - 2) / 4, 0, static_cast<int>(kNumOutputBuckets) - 1);
 }
 
 // ============================================================================
@@ -240,32 +285,18 @@ struct DirtyFeatures {
 }
 
 // ============================================================================
-// 3. LayerStack Material Bucket Struct & Full Network Parameters
+// 3. Full Network Parameters (Bullet 1.0 Quantized Layout)
 // ============================================================================
 
-struct alignas(64) LayerStackBucket {
-    // fc_0: 1024 -> 16
-    alignas(64) std::array<int32_t, kFc0OutDims>               fc0_biases{};    // 64 B
-    alignas(64) std::array<int8_t, kFc0OutDims* kFc0InDims>  fc0_weights{};   // 16,384 B
-    // Transposed/repacked sparse-block weights: [256 x 4-byte blocks][16 outputs][4 bytes] = 16,384 B
-    alignas(64) std::array<int8_t, kFc0InDims* kFc0OutDims>  fc0_weights_t{}; // 16,384 B
-
-    // fc_1: 32 -> 32
-    alignas(64) std::array<int32_t, kFc1OutDims>               fc1_biases{};  // 128 B
-    alignas(64) std::array<int8_t,  kFc1OutDims * kFc1InDims>  fc1_weights{}; // 1,024 B
-
-    // fc_2: 96 -> 1 (first 32 dims fc0 dual-activation + last 64 dims fc1 dual-activation)
-    int32_t                                                    fc2_bias = 0;  // 4 B
-    alignas(64) std::array<int8_t,  kFc2InDims>                fc2_weights{}; // 96 B
-};
-
-struct NetworkParameters {
-    // Feature Transformer: biases int16_t[1024] (2,048 B) + weights int8_t[67584 * 1024] (69,206,016 B)
-    alignas(64) std::array<int16_t, kFtHalfDims>               ft_biases{};
-    alignas(64) std::array<int8_t,  kFtInputDims * kFtHalfDims> ft_weights{};
-
-    // 4 material buckets (LayerStacks)
-    std::array<LayerStackBucket, kNumLsBuckets>                buckets{};
+struct alignas(64) NetworkParameters {
+    // 1. Feature Transformer weights: int16_t[12288 * 1024] (25,165,824 B)
+    alignas(64) std::array<int16_t, kFtInputDims * kFtHalfDims> ft_weights{};
+    // 2. Feature Transformer biases: int16_t[1024] (2,048 B)
+    alignas(64) std::array<int16_t, kFtHalfDims> ft_biases{};
+    // 3. Output weights: int16_t[8][2048] (32,768 B, layout [bucket][0..1023=stm, 1024..2047=ntm])
+    alignas(64) std::array<std::array<int16_t, 2 * kFtHalfDims>, kNumOutputBuckets> out_weights{};
+    // 4. Output biases: int16_t[8] (16 B, quantized by kQA * kQB)
+    alignas(64) std::array<int16_t, kNumOutputBuckets> out_biases{};
 };
 
 // ============================================================================
@@ -577,8 +608,8 @@ struct alignas(64) FinnyEntry {
 };
 
 struct FinnyTable {
-    // [perspective 2][h_flip 2][kNumBuckets]: avoids cache thrashing when king crosses the d/e file boundary
-    std::array<std::array<std::array<FinnyEntry, kNumBuckets>, 2>, 2> entries{};
+    // [perspective 2][h_flip 2][kNumInputBuckets]: avoids cache thrashing when king crosses the d/e file boundary
+    std::array<std::array<std::array<FinnyEntry, kNumInputBuckets>, 2>, 2> entries{};
     uint64_t network_id = 0ULL;
 
     void clear() noexcept {
@@ -592,7 +623,7 @@ struct FinnyTable {
     }
 };
 
-// 4. Evaluator Core Class (binary loader, incremental accumulator, forward inference)
+// 4. Evaluator Core Class (binary loader, incremental accumulator, SCReLU forward inference)
 // ============================================================================
 
 class Evaluator {
@@ -614,56 +645,46 @@ public:
         for (size_t i = 0; i < kFtHalfDims; ++i) {
             params_->ft_biases[i] = static_cast<int16_t>((next_val() % 65ULL) - 32ULL);
         }
-        // Populate FT weights deterministically with piece-value and centralization gradients
-        std::memset(params_->ft_weights.data(), 0, params_->ft_weights.size());
-        constexpr int16_t kPieceBase[6] = {12, 34, 36, 52, 96, 0};
-        for (size_t ksq = 0; ksq < kNumBuckets; ++ksq) {
-            for (size_t plane = 0; plane < 11; ++plane) {
-                const int sign = (plane < 10 && (plane % 2 == 1)) ? -1 : 1;
-                const int pt   = (plane < 10) ? static_cast<int>(plane / 2) : 5;
-                const int base = sign * kPieceBase[pt];
-                for (size_t sq = 0; sq < 64; ++sq) {
-                    const size_t feat_idx = sq + plane * 64 + ksq * 704;
-                    int8_t* w_row = &params_->ft_weights[feat_idx * kFtHalfDims];
-                    const int center_bonus = 7 - static_cast<int>(
-                        std::abs(static_cast<int>(sq & 7) - 3) + std::abs(static_cast<int>(sq >> 3) - 3));
-                    for (size_t d = 0; d < kFtHalfDims; ++d) {
-                        const int jitter = static_cast<int>(((feat_idx * 131 + d * 17) & 7)) - 3;
-                        w_row[d] = static_cast<int8_t>(std::clamp(base + sign * center_bonus + jitter, -127, 127));
+
+        // Populate FT weights deterministically with distinct per-bucket, per-piece (including king), and per-square values
+        constexpr int16_t kPieceBase[6] = {12, 34, 36, 52, 96, 18};
+        for (size_t b = 0; b < kNumInputBuckets; ++b) {
+            for (size_t side = 0; side < 2; ++side) {
+                const int sign = (side == 0) ? 1 : -1;
+                for (size_t pt = 0; pt < 6; ++pt) {
+                    const int base = sign * kPieceBase[pt];
+                    for (size_t sq = 0; sq < 64; ++sq) {
+                        const size_t feat_idx = b * 768 + side * 384 + pt * 64 + sq;
+                        int16_t* w_row = &params_->ft_weights[feat_idx * kFtHalfDims];
+                        const int center_bonus = 7 - static_cast<int>(
+                            std::abs(static_cast<int>(sq & 7) - 3) + std::abs(static_cast<int>(sq >> 3) - 3));
+                        for (size_t d = 0; d < kFtHalfDims; ++d) {
+                            const int jitter = static_cast<int>(((feat_idx * 131 + d * 17) & 15)) - 7;
+                            w_row[d] = static_cast<int16_t>(std::clamp(base + sign * center_bonus + jitter, -127, 127));
+                        }
                     }
                 }
             }
         }
 
-        for (size_t b = 0; b < kNumLsBuckets; ++b) {
-            auto& ls = params_->buckets[b];
-            for (size_t i = 0; i < kFc0OutDims; ++i) {
-                ls.fc0_biases[i] = static_cast<int32_t>((next_val() % 256ULL) - 128ULL);
+        // Keep test output weights within Bullet AdamW clipping bounds (|w| <= 64 < 127)
+        for (size_t ob = 0; ob < kNumOutputBuckets; ++ob) {
+            auto& ow = params_->out_weights[ob];
+            for (size_t i = 0; i < ow.size(); ++i) {
+                ow[i] = static_cast<int16_t>((next_val() % 65ULL) - 32ULL);
             }
-            for (size_t i = 0; i < ls.fc0_weights.size(); ++i) {
-                ls.fc0_weights[i] = static_cast<int8_t>((next_val() % 33ULL) - 16ULL);
-            }
-            for (size_t i = 0; i < kFc1OutDims; ++i) {
-                ls.fc1_biases[i] = static_cast<int32_t>((next_val() % 256ULL) - 128ULL);
-            }
-            for (size_t i = 0; i < ls.fc1_weights.size(); ++i) {
-                ls.fc1_weights[i] = static_cast<int8_t>((next_val() % 33ULL) - 16ULL);
-            }
-            ls.fc2_bias = static_cast<int32_t>((next_val() % 128ULL) - 64ULL);
-            for (size_t i = 0; i < kFc2InDims; ++i) {
-                ls.fc2_weights[i] = static_cast<int8_t>((next_val() % 33ULL) - 16ULL);
-            }
+            params_->out_biases[ob] = static_cast<int16_t>((next_val() % 257ULL) - 128ULL);
         }
-        pack_fc0_weights();
+
         ++network_id_;
     }
 
     // ------------------------------------------------------------------------
-    // Unified in-memory network loader: validates 69,278,980-byte layout and VERSION / NET_HASH / FT_HASH / FC_HASH
+    // Unified in-memory network loader: accepts raw (25,200,656 B) or Bullet 64B-padded (25,200,704 B) binaries
     // ------------------------------------------------------------------------
     [[nodiscard]] bool load_network_from_memory(const void* data, size_t size) {
         network_loaded_ = false;
-        if (data == nullptr || size < kExpectedFileSize) {
+        if (data == nullptr || (size != kRawFileSize && size != kPaddedFileSize)) {
             return false;
         }
 
@@ -671,51 +692,23 @@ public:
         size_t offset = 0;
 
         auto read_bytes = [&](void* dst, size_t n) -> bool {
-            if (offset + n > size) return false;
+            if (offset + n > kRawFileSize) return false;
             std::memcpy(dst, bytes + offset, n);
             offset += n;
             return true;
-            };
-        auto read_u32 = [&](uint32_t& out) -> bool {
-            return read_bytes(&out, sizeof(uint32_t));
-            };
+        };
 
-        // 1. Validate Header
-        uint32_t version = 0, net_hash = 0, desc_len = 0;
-        if (!read_u32(version) || version != kVersion) return false;
-        if (!read_u32(net_hash) || net_hash != kNetHash) return false;
-        if (!read_u32(desc_len) || desc_len > 4096U) return false;
-        if (size != (kExpectedFileSize - 84ULL) + desc_len) return false;
-
-        if (offset + desc_len > size) return false;
-        offset += desc_len;
-
-        // 2. Validate Feature Transformer Header
-        uint32_t ft_hash = 0;
-        if (!read_u32(ft_hash) || ft_hash != kFtHash) return false;
-
-        if (!read_bytes(params_->ft_biases.data(), params_->ft_biases.size() * sizeof(int16_t))) {
-            return false;
+        // Strictly matches Bullet 1.0 SavedFormat order: l0w -> l0b -> l1w (transposed) -> l1b
+        if (!read_bytes(params_->ft_weights.data(), params_->ft_weights.size() * sizeof(int16_t))) return false;
+        if (!read_bytes(params_->ft_biases.data(),  params_->ft_biases.size() * sizeof(int16_t)))  return false;
+        for (size_t b = 0; b < kNumOutputBuckets; ++b) {
+            if (!read_bytes(params_->out_weights[b].data(), params_->out_weights[b].size() * sizeof(int16_t))) {
+                return false;
+            }
         }
-        if (!read_bytes(params_->ft_weights.data(), params_->ft_weights.size() * sizeof(int8_t))) {
-            return false;
-        }
+        if (!read_bytes(params_->out_biases.data(), params_->out_biases.size() * sizeof(int16_t))) return false;
 
-        // 3. Load all 4 LayerStack material buckets
-        for (size_t b = 0; b < kNumLsBuckets; ++b) {
-            uint32_t fc_hash = 0;
-            if (!read_u32(fc_hash) || fc_hash != kFcHash) return false;
-
-            auto& ls = params_->buckets[b];
-            if (!read_bytes(ls.fc0_biases.data(), ls.fc0_biases.size() * sizeof(int32_t))) return false;
-            if (!read_bytes(ls.fc0_weights.data(), ls.fc0_weights.size() * sizeof(int8_t))) return false;
-            if (!read_bytes(ls.fc1_biases.data(), ls.fc1_biases.size() * sizeof(int32_t))) return false;
-            if (!read_bytes(ls.fc1_weights.data(), ls.fc1_weights.size() * sizeof(int8_t))) return false;
-            if (!read_bytes(&ls.fc2_bias, sizeof(int32_t))) return false;
-            if (!read_bytes(ls.fc2_weights.data(), ls.fc2_weights.size() * sizeof(int8_t))) return false;
-        }
-
-        pack_fc0_weights();
+        assert(offset == kRawFileSize);
         ++network_id_;
         network_loaded_ = true;
         return true;
@@ -750,8 +743,10 @@ public:
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
         if (!ifs.is_open()) return false;
 
-        const auto file_size = static_cast<size_t>(ifs.tellg());
-        if (file_size < kExpectedFileSize) {
+        const std::streampos end_pos = ifs.tellg();
+        if (end_pos <= 0) return false;
+        const auto file_size = static_cast<size_t>(end_pos);
+        if (file_size != kRawFileSize && file_size != kPaddedFileSize) {
             return false;
         }
         ifs.seekg(0, std::ios::beg);
@@ -763,49 +758,21 @@ public:
         return load_network_from_memory(buffer.data(), buffer.size());
     }
 
-    // Export binary network file (header + FT parameters + 4 LayerStack buckets) for local load_network() self-test verification
+    // Export raw Bullet 1.0 binary network file (25,200,656 bytes) for local load_network() self-test verification
     [[nodiscard]] bool save_network(const std::string& path) const {
         std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) return false;
 
-        // Binary layout matching kExpectedFileSize (69,278,980 bytes):
-        // Header (Version 4B + NetHash 4B + DescLen 4B + FT_HASH 4B = 16 B) + Desc (84 B) = 100 B
-        // FT params = ft_biases (2,048 B) + ft_weights (69,206,016 B) = 69,208,064 B
-        // 4 LayerStacks = 4 * (FC_HASH 4 B + bucket params 17,700 B) = 70,816 B
-        // Total: 100 + 69,208,064 + 70,816 = 69,278,980 bytes
-        const std::string desc(84, 'V');
-        const uint32_t version  = kVersion;
-        const uint32_t net_hash = kNetHash;
-        const uint32_t desc_len = static_cast<uint32_t>(desc.size());
-        const uint32_t ft_hash  = kFtHash;
-        const uint32_t fc_hash  = kFcHash;
-
-        ofs.write(reinterpret_cast<const char*>(&version),  sizeof(uint32_t));
-        ofs.write(reinterpret_cast<const char*>(&net_hash), sizeof(uint32_t));
-        ofs.write(reinterpret_cast<const char*>(&desc_len), sizeof(uint32_t));
-        ofs.write(desc.data(), static_cast<std::streamsize>(desc.size()));
-        ofs.write(reinterpret_cast<const char*>(&ft_hash),  sizeof(uint32_t));
-
+        ofs.write(reinterpret_cast<const char*>(params_->ft_weights.data()),
+                  static_cast<std::streamsize>(params_->ft_weights.size() * sizeof(int16_t)));
         ofs.write(reinterpret_cast<const char*>(params_->ft_biases.data()),
                   static_cast<std::streamsize>(params_->ft_biases.size() * sizeof(int16_t)));
-        ofs.write(reinterpret_cast<const char*>(params_->ft_weights.data()),
-                  static_cast<std::streamsize>(params_->ft_weights.size() * sizeof(int8_t)));
-
-        for (size_t b = 0; b < kNumLsBuckets; ++b) {
-            const auto& ls = params_->buckets[b];
-            ofs.write(reinterpret_cast<const char*>(&fc_hash), sizeof(uint32_t));
-            ofs.write(reinterpret_cast<const char*>(ls.fc0_biases.data()),
-                      static_cast<std::streamsize>(ls.fc0_biases.size() * sizeof(int32_t)));
-            ofs.write(reinterpret_cast<const char*>(ls.fc0_weights.data()),
-                      static_cast<std::streamsize>(ls.fc0_weights.size() * sizeof(int8_t)));
-            ofs.write(reinterpret_cast<const char*>(ls.fc1_biases.data()),
-                      static_cast<std::streamsize>(ls.fc1_biases.size() * sizeof(int32_t)));
-            ofs.write(reinterpret_cast<const char*>(ls.fc1_weights.data()),
-                      static_cast<std::streamsize>(ls.fc1_weights.size() * sizeof(int8_t)));
-            ofs.write(reinterpret_cast<const char*>(&ls.fc2_bias), sizeof(int32_t));
-            ofs.write(reinterpret_cast<const char*>(ls.fc2_weights.data()),
-                      static_cast<std::streamsize>(ls.fc2_weights.size() * sizeof(int8_t)));
+        for (size_t b = 0; b < kNumOutputBuckets; ++b) {
+            ofs.write(reinterpret_cast<const char*>(params_->out_weights[b].data()),
+                      static_cast<std::streamsize>(params_->out_weights[b].size() * sizeof(int16_t)));
         }
+        ofs.write(reinterpret_cast<const char*>(params_->out_biases.data()),
+                  static_cast<std::streamsize>(params_->out_biases.size() * sizeof(int16_t)));
 
         return ofs.good();
     }
@@ -818,9 +785,9 @@ public:
     void refresh_perspective(const Position& pos, Color perspective, Accumulator& acc, FinnyTable* ft = nullptr) const noexcept {
         const Bitboard king_bb = pos.pieces(perspective, PieceType::King);
         if (king_bb.empty()) return;
-        const Square ksq = king_bb.lsb();
-        const int    bucket = k32h3_bucket(perspective, ksq, pos.k32h3_state_block(perspective));
-        const bool   h_flip = file_of(ksq) < 4U;
+        const Square ksq    = king_bb.lsb();
+        const int    bucket = bullet_king_bucket(perspective, ksq);
+        const bool   h_flip = bullet_h_flip(perspective, ksq) != 0U;
 
         auto& vec = acc[perspective];
 
@@ -836,8 +803,8 @@ public:
                 entry.valid = true;
             }
 
-            const int8_t* rem_rows[32];
-            const int8_t* add_rows[32];
+            const int16_t* rem_rows[32];
+            const int16_t* add_rows[32];
             size_t num_rem = 0;
             size_t num_add = 0;
 
@@ -848,16 +815,16 @@ public:
                 if (cur_bb == prev_bb) continue;
 
                 Bitboard removed = prev_bb & ~cur_bb;
-                Bitboard added = cur_bb & ~prev_bb;
+                Bitboard added   = cur_bb & ~prev_bb;
 
                 while (removed.any()) {
                     const Square sq = removed.pop_lsb();
-                    const int feat_idx = k32h3_index(perspective, ksq, bucket, p, sq);
+                    const int feat_idx = bullet_feature_index(perspective, ksq, bucket, p, sq);
                     rem_rows[num_rem++] = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
                 }
                 while (added.any()) {
                     const Square sq = added.pop_lsb();
-                    const int feat_idx = k32h3_index(perspective, ksq, bucket, p, sq);
+                    const int feat_idx = bullet_feature_index(perspective, ksq, bucket, p, sq);
                     add_rows[num_add++] = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
                 }
                 entry.piece_bbs[p_idx] = cur_bb;
@@ -865,46 +832,46 @@ public:
 
             if (num_rem > 0 || num_add > 0) {
 #if defined(__AVX2__)
-                // Register-blocked update (64 dims = 4 YMM registers per iteration): single pass writes both entry.acc and target vec, eliminating the 2 KB tail copy
+                // Register-blocked update (64 dims = 4 YMM registers per iteration): writes both entry.acc and target vec in one pass
                 for (size_t i = 0; i < kFtHalfDims; i += 64) {
                     __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i]));
                     __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 16]));
                     __m256i a2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 32]));
                     __m256i a3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 48]));
                     for (size_t r = 0; r < num_rem; ++r) {
-                        const int8_t* w = rem_rows[r] + i;
-                        a0 = _mm256_sub_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(w))));
-                        a1 = _mm256_sub_epi16(a1, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(w + 16))));
-                        a2 = _mm256_sub_epi16(a2, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(w + 32))));
-                        a3 = _mm256_sub_epi16(a3, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(w + 48))));
+                        const int16_t* w = rem_rows[r] + i;
+                        a0 = _mm256_sub_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+                        a1 = _mm256_sub_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+                        a2 = _mm256_sub_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+                        a3 = _mm256_sub_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
                     }
                     for (size_t a = 0; a < num_add; ++a) {
-                        const int8_t* w = add_rows[a] + i;
-                        a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(w))));
-                        a1 = _mm256_add_epi16(a1, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(w + 16))));
-                        a2 = _mm256_add_epi16(a2, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(w + 32))));
-                        a3 = _mm256_add_epi16(a3, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(w + 48))));
+                        const int16_t* w = add_rows[a] + i;
+                        a0 = _mm256_add_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+                        a1 = _mm256_add_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+                        a2 = _mm256_add_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+                        a3 = _mm256_add_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
                     }
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i]), a0);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i]),      a0);
                     _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 16]), a1);
                     _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 32]), a2);
                     _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 48]), a3);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i]), a0);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i]),      a0);
                     _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 16]), a1);
                     _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 32]), a2);
                     _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 48]), a3);
                 }
 #else
                 for (size_t r = 0; r < num_rem; ++r) {
-                    const int8_t* w_row = rem_rows[r];
+                    const int16_t* w_row = rem_rows[r];
                     for (size_t i = 0; i < kFtHalfDims; ++i) {
-                        entry.acc[i] = static_cast<int16_t>(entry.acc[i] - static_cast<int16_t>(w_row[i]));
+                        entry.acc[i] = static_cast<int16_t>(entry.acc[i] - w_row[i]);
                     }
                 }
                 for (size_t a = 0; a < num_add; ++a) {
-                    const int8_t* w_row = add_rows[a];
+                    const int16_t* w_row = add_rows[a];
                     for (size_t i = 0; i < kFtHalfDims; ++i) {
-                        entry.acc[i] = static_cast<int16_t>(entry.acc[i] + static_cast<int16_t>(w_row[i]));
+                        entry.acc[i] = static_cast<int16_t>(entry.acc[i] + w_row[i]);
                     }
                 }
                 vec = entry.acc;
@@ -917,32 +884,39 @@ public:
             vec = params_->ft_biases;
             for (Square sq : pos.occupancy()) {
                 const Piece p = pos.piece_on(sq);
-                const int feat_idx = k32h3_index(perspective, ksq, bucket, p, sq);
-                const int8_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+                const int feat_idx = bullet_feature_index(perspective, ksq, bucket, p, sq);
+                const int16_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
 #if defined(__AVX2__)
-                for (size_t i = 0; i < kFtHalfDims; i += 16) {
-                    __m128i w8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_row[i]));
-                    __m256i w16 = _mm256_cvtepi8_epi16(w8);
-                    __m256i a16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&vec[i]));
-                    a16 = _mm256_add_epi16(a16, w16);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i]), a16);
+                for (size_t i = 0; i < kFtHalfDims; i += 64) {
+                    __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&vec[i]));
+                    __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&vec[i + 16]));
+                    __m256i a2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&vec[i + 32]));
+                    __m256i a3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&vec[i + 48]));
+                    a0 = _mm256_add_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i])));
+                    a1 = _mm256_add_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i + 16])));
+                    a2 = _mm256_add_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i + 32])));
+                    a3 = _mm256_add_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i + 48])));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i]),      a0);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 16]), a1);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 32]), a2);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 48]), a3);
                 }
 #else
                 for (size_t i = 0; i < kFtHalfDims; ++i) {
-                    vec[i] = static_cast<int16_t>(vec[i] + static_cast<int16_t>(w_row[i]));
+                    vec[i] = static_cast<int16_t>(vec[i] + w_row[i]);
                 }
 #endif
             }
         }
 
         if (perspective == Color::White) {
-            acc.white_king_sq = ksq;
-            acc.white_bucket = bucket;
+            acc.white_king_sq  = ksq;
+            acc.white_bucket   = bucket;
             acc.computed_white = true;
         }
         else {
-            acc.black_king_sq = ksq;
-            acc.black_bucket = bucket;
+            acc.black_king_sq  = ksq;
+            acc.black_bucket   = bucket;
             acc.computed_black = true;
         }
     }
@@ -954,28 +928,44 @@ public:
     }
 
     // Fast incremental Accumulator update after make_move:
-    // - If a perspective's king moved or its state block changed, refresh that perspective in O(N);
-    // - Otherwise sign-extend changed piece weights from int8_t and add/subtract into int16_t[1024].
+    // - Refresh a perspective only when uncomputed or when its king changed (bucket, h_flip);
+    // - Otherwise apply int16_t feature deltas (including same-bucket/same-flip king moves).
     void update_on_make_move(
         const Position& pos_after_move,
         const DirtyFeatures& df,
         Accumulator& acc) const noexcept
     {
         // White perspective update
-        const bool w_phase_changed = !acc.computed_white ||
-            pos_after_move.k32h3_state_block(Color::White) != (acc.white_bucket / kNumKingBuckets);
-        if (w_phase_changed || df.white_king_moved) {
+        if (!acc.computed_white) {
             refresh_perspective(pos_after_move, Color::White, acc);
+        }
+        else if (df.white_king_moved) {
+            const Bitboard wk_bb = pos_after_move.pieces(Color::White, PieceType::King);
+            if (wk_bb.empty() || king_bucket_changed(Color::White, acc.white_king_sq, wk_bb.lsb())) {
+                refresh_perspective(pos_after_move, Color::White, acc);
+            }
+            else {
+                apply_delta_perspective(Color::White, acc.white_king_sq, acc.white_bucket, df, acc.white, false);
+                acc.white_king_sq = wk_bb.lsb();
+            }
         }
         else {
             apply_delta_perspective(Color::White, acc.white_king_sq, acc.white_bucket, df, acc.white, false);
         }
 
         // Black perspective update
-        const bool b_phase_changed = !acc.computed_black ||
-            pos_after_move.k32h3_state_block(Color::Black) != (acc.black_bucket / kNumKingBuckets);
-        if (b_phase_changed || df.black_king_moved) {
+        if (!acc.computed_black) {
             refresh_perspective(pos_after_move, Color::Black, acc);
+        }
+        else if (df.black_king_moved) {
+            const Bitboard bk_bb = pos_after_move.pieces(Color::Black, PieceType::King);
+            if (bk_bb.empty() || king_bucket_changed(Color::Black, acc.black_king_sq, bk_bb.lsb())) {
+                refresh_perspective(pos_after_move, Color::Black, acc);
+            }
+            else {
+                apply_delta_perspective(Color::Black, acc.black_king_sq, acc.black_bucket, df, acc.black, false);
+                acc.black_king_sq = bk_bb.lsb();
+            }
         }
         else {
             apply_delta_perspective(Color::Black, acc.black_king_sq, acc.black_bucket, df, acc.black, false);
@@ -990,26 +980,46 @@ public:
         Accumulator& child,
         FinnyTable* ft = nullptr) const noexcept
     {
-        const bool w_phase_changed = !parent.computed_white ||
-            pos_after_move.k32h3_state_block(Color::White) != (parent.white_bucket / kNumKingBuckets);
-        if (w_phase_changed || df.white_king_moved) {
+        if (!parent.computed_white) {
             refresh_perspective(pos_after_move, Color::White, child, ft);
         }
+        else if (df.white_king_moved) {
+            const Bitboard wk_bb = pos_after_move.pieces(Color::White, PieceType::King);
+            if (wk_bb.empty() || king_bucket_changed(Color::White, parent.white_king_sq, wk_bb.lsb())) {
+                refresh_perspective(pos_after_move, Color::White, child, ft);
+            }
+            else {
+                child.white_king_sq  = wk_bb.lsb();
+                child.white_bucket   = parent.white_bucket;
+                child.computed_white = true;
+                apply_delta_perspective(Color::White, parent.white_king_sq, parent.white_bucket, df, parent.white, child.white);
+            }
+        }
         else {
-            child.white_king_sq = parent.white_king_sq;
-            child.white_bucket = parent.white_bucket;
+            child.white_king_sq  = parent.white_king_sq;
+            child.white_bucket   = parent.white_bucket;
             child.computed_white = true;
             apply_delta_perspective(Color::White, parent.white_king_sq, parent.white_bucket, df, parent.white, child.white);
         }
 
-        const bool b_phase_changed = !parent.computed_black ||
-            pos_after_move.k32h3_state_block(Color::Black) != (parent.black_bucket / kNumKingBuckets);
-        if (b_phase_changed || df.black_king_moved) {
+        if (!parent.computed_black) {
             refresh_perspective(pos_after_move, Color::Black, child, ft);
         }
+        else if (df.black_king_moved) {
+            const Bitboard bk_bb = pos_after_move.pieces(Color::Black, PieceType::King);
+            if (bk_bb.empty() || king_bucket_changed(Color::Black, parent.black_king_sq, bk_bb.lsb())) {
+                refresh_perspective(pos_after_move, Color::Black, child, ft);
+            }
+            else {
+                child.black_king_sq  = bk_bb.lsb();
+                child.black_bucket   = parent.black_bucket;
+                child.computed_black = true;
+                apply_delta_perspective(Color::Black, parent.black_king_sq, parent.black_bucket, df, parent.black, child.black);
+            }
+        }
         else {
-            child.black_king_sq = parent.black_king_sq;
-            child.black_bucket = parent.black_bucket;
+            child.black_king_sq  = parent.black_king_sq;
+            child.black_bucket   = parent.black_bucket;
             child.computed_black = true;
             apply_delta_perspective(Color::Black, parent.black_king_sq, parent.black_bucket, df, parent.black, child.black);
         }
@@ -1021,19 +1031,35 @@ public:
         const DirtyFeatures& df,
         Accumulator& acc) const noexcept
     {
-        const bool w_phase_changed = !acc.computed_white ||
-            pos_after_undo.k32h3_state_block(Color::White) != (acc.white_bucket / kNumKingBuckets);
-        if (w_phase_changed || df.white_king_moved) {
+        if (!acc.computed_white) {
             refresh_perspective(pos_after_undo, Color::White, acc);
+        }
+        else if (df.white_king_moved) {
+            const Bitboard wk_bb = pos_after_undo.pieces(Color::White, PieceType::King);
+            if (wk_bb.empty() || king_bucket_changed(Color::White, acc.white_king_sq, wk_bb.lsb())) {
+                refresh_perspective(pos_after_undo, Color::White, acc);
+            }
+            else {
+                apply_delta_perspective(Color::White, acc.white_king_sq, acc.white_bucket, df, acc.white, true);
+                acc.white_king_sq = wk_bb.lsb();
+            }
         }
         else {
             apply_delta_perspective(Color::White, acc.white_king_sq, acc.white_bucket, df, acc.white, true);
         }
 
-        const bool b_phase_changed = !acc.computed_black ||
-            pos_after_undo.k32h3_state_block(Color::Black) != (acc.black_bucket / kNumKingBuckets);
-        if (b_phase_changed || df.black_king_moved) {
+        if (!acc.computed_black) {
             refresh_perspective(pos_after_undo, Color::Black, acc);
+        }
+        else if (df.black_king_moved) {
+            const Bitboard bk_bb = pos_after_undo.pieces(Color::Black, PieceType::King);
+            if (bk_bb.empty() || king_bucket_changed(Color::Black, acc.black_king_sq, bk_bb.lsb())) {
+                refresh_perspective(pos_after_undo, Color::Black, acc);
+            }
+            else {
+                apply_delta_perspective(Color::Black, acc.black_king_sq, acc.black_bucket, df, acc.black, true);
+                acc.black_king_sq = bk_bb.lsb();
+            }
         }
         else {
             apply_delta_perspective(Color::Black, acc.black_king_sq, acc.black_bucket, df, acc.black, true);
@@ -1061,7 +1087,7 @@ public:
     }
 
     // ------------------------------------------------------------------------
-    // Forward inference entry point: evaluate(pos, acc)
+    // Forward inference entry point: evaluate(pos, acc) (SCReLU + 8 output buckets)
     // ------------------------------------------------------------------------
     [[nodiscard]] int evaluate(const Position& pos, Accumulator& acc) const noexcept {
         if (!acc.computed_white) refresh_perspective(pos, Color::White, acc);
@@ -1073,241 +1099,66 @@ public:
         const auto& us_acc   = acc[us];
         const auto& them_acc = acc[them];
 
-        // 1. Feature Transformer Pairwise Clipped-ReLU:
-        // Clamp each perspective to [0, 255], multiply the first half (512 dims) with the second half (512 dims), and shift right by 9:
-        // out[i] = (clamp(acc[i], 0, 255) * clamp(acc[i + 512], 0, 255)) >> 9  (range [0, 127])
-        // Concatenating Us (512) and Them (512) produces the 1024-dim input ft_out.
-        alignas(64) std::array<uint8_t, kFc0InDims> ft_out;
-#if defined(__AVX2__)
-        struct NnzEntry {
-            alignas(16) uint16_t indices[8];
-        };
-        static constexpr auto kNnzTable = []() consteval {
-            std::array<NnzEntry, 256> tbl{};
-            for (size_t m = 0; m < 256; ++m) {
-                size_t cnt = 0;
-                for (uint16_t b = 0; b < 8; ++b) {
-                    if (m & (1ULL << b)) tbl[m].indices[cnt++] = b;
-                }
-            }
-            return tbl;
-        }();
+        const int bucket = select_output_bucket(pos.occupancy().popcount());
+        const int16_t* us_w   = params_->out_weights[static_cast<size_t>(bucket)].data();
+        const int16_t* them_w = us_w + kFtHalfDims;
 
+        int64_t sum = 0;
+#if defined(__AVX2__)
+        // 4 independent int32 vector accumulators reduce to int64_t (prevents int32 saturation and maximizes ILP)
         const __m256i zero   = _mm256_setzero_si256();
-        const __m256i max255 = _mm256_set1_epi16(255);
-        uint16_t nnz[kFc0InDims / 4 + 16];
-        size_t nnz_cnt = 0;
+        const __m256i max_qa = _mm256_set1_epi16(static_cast<int16_t>(kQA));
+        __m256i sum0 = zero;
+        __m256i sum1 = zero;
+        __m256i sum2 = zero;
+        __m256i sum3 = zero;
 
-        // Single-stream linear pass over Us and Them accumulators (improves L1 hardware prefetching);
-        // omits 32 _mm256_permute4x64_epi64 ops because pack_fc0_weights() pre-reorders weight blocks to match natural lane order (bit-exact).
-        for (size_t i = 0; i < kFtPairwiseOut; i += 32) {
-            const __m256i u0_lo = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i])), zero), max255);
-            const __m256i u1_lo = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i + kFtPairwiseOut])), zero), max255);
-            const __m256i u0_hi = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i + 16])), zero), max255);
-            const __m256i u1_hi = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i + kFtPairwiseOut + 16])), zero), max255);
-            const __m256i prod_u_lo = _mm256_srli_epi16(_mm256_mullo_epi16(u0_lo, u1_lo), 9);
-            const __m256i prod_u_hi = _mm256_srli_epi16(_mm256_mullo_epi16(u0_hi, u1_hi), 9);
-            const __m256i pack_u = _mm256_packus_epi16(prod_u_lo, prod_u_hi);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(&ft_out[i]), pack_u);
+        for (size_t i = 0; i < kFtHalfDims; i += 32) {
+            const __m256i u0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i])), zero), max_qa);
+            const __m256i u1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&us_acc[i + 16])), zero), max_qa);
+            const __m256i t0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i])), zero), max_qa);
+            const __m256i t1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i + 16])), zero), max_qa);
 
-            const uint32_t mask_u = static_cast<uint32_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(pack_u, zero)))) & 0xFFU;
-            const __m128i base_u = _mm_set1_epi16(static_cast<int16_t>(i >> 2));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(&nnz[nnz_cnt]),
-                             _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(kNnzTable[mask_u].indices)), base_u));
-            nnz_cnt += static_cast<size_t>(std::popcount(mask_u));
+            const __m256i uw0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&us_w[i]));
+            const __m256i uw1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&us_w[i + 16]));
+            const __m256i tw0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&them_w[i]));
+            const __m256i tw1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&them_w[i + 16]));
+
+            sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(_mm256_mullo_epi16(u0, uw0), u0));
+            sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(_mm256_mullo_epi16(u1, uw1), u1));
+            sum2 = _mm256_add_epi32(sum2, _mm256_madd_epi16(_mm256_mullo_epi16(t0, tw0), t0));
+            sum3 = _mm256_add_epi32(sum3, _mm256_madd_epi16(_mm256_mullo_epi16(t1, tw1), t1));
         }
 
-        for (size_t i = 0; i < kFtPairwiseOut; i += 32) {
-            const __m256i t0_lo = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i])), zero), max255);
-            const __m256i t1_lo = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i + kFtPairwiseOut])), zero), max255);
-            const __m256i t0_hi = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i + 16])), zero), max255);
-            const __m256i t1_hi = _mm256_min_epi16(_mm256_max_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(&them_acc[i + kFtPairwiseOut + 16])), zero), max255);
-            const __m256i prod_t_lo = _mm256_srli_epi16(_mm256_mullo_epi16(t0_lo, t1_lo), 9);
-            const __m256i prod_t_hi = _mm256_srli_epi16(_mm256_mullo_epi16(t0_hi, t1_hi), 9);
-            const __m256i pack_t = _mm256_packus_epi16(prod_t_lo, prod_t_hi);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(&ft_out[i + kFtPairwiseOut]), pack_t);
-
-            const uint32_t mask_t = static_cast<uint32_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(pack_t, zero)))) & 0xFFU;
-            const __m128i base_t = _mm_set1_epi16(static_cast<int16_t>((i + kFtPairwiseOut) >> 2));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(&nnz[nnz_cnt]),
-                             _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(kNnzTable[mask_t].indices)), base_t));
-            nnz_cnt += static_cast<size_t>(std::popcount(mask_t));
-        }
+        auto hsum_epi32_to_i64 = [](__m256i v) noexcept -> int64_t {
+            const __m256i lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(v));
+            const __m256i hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(v, 1));
+            const __m256i s4 = _mm256_add_epi64(lo, hi);
+            const __m128i s2 = _mm_add_epi64(_mm256_castsi256_si128(s4), _mm256_extracti128_si256(s4, 1));
+            const __m128i s1 = _mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2));
+#if defined(__x86_64__) || defined(_M_X64)
+            return static_cast<int64_t>(_mm_cvtsi128_si64(s1));
 #else
-        for (size_t i = 0; i < kFtPairwiseOut; ++i) {
-            const int32_t u0 = std::clamp<int32_t>(us_acc[i],                  0, 255);
-            const int32_t u1 = std::clamp<int32_t>(us_acc[i + kFtPairwiseOut], 0, 255);
-            ft_out[i] = static_cast<uint8_t>((u0 * u1) >> 9);
-
-            const int32_t t0 = std::clamp<int32_t>(them_acc[i],                  0, 255);
-            const int32_t t1 = std::clamp<int32_t>(them_acc[i + kFtPairwiseOut], 0, 255);
-            ft_out[i + kFtPairwiseOut] = static_cast<uint8_t>((t0 * t1) >> 9);
-        }
+            alignas(16) int64_t out[2];
+            _mm_store_si128(reinterpret_cast<__m128i*>(out), s1);
+            return out[0];
 #endif
-
-        // 2. Select LayerStack bucket by total piece count: bucket = std::clamp((piece_count - 1) / 8, 0, 3)
-        const int piece_count = pos.occupancy().popcount();
-        const int bucket_idx  = select_layer_stack_bucket(piece_count);
-        const auto& ls        = params_->buckets[static_cast<size_t>(bucket_idx)];
-
-        // 3. fc_0 (1024 -> 16): sparse non-zero block 2x unrolled AVX2 matmul with 4 independent accumulators (bit-exact)
-#if defined(__AVX2__)
-        const __m256i ones = _mm256_set1_epi16(1);
-        __m256i acc0_a = _mm256_load_si256(reinterpret_cast<const __m256i*>(&ls.fc0_biases[0]));
-        __m256i acc1_a = _mm256_load_si256(reinterpret_cast<const __m256i*>(&ls.fc0_biases[8]));
-        __m256i acc0_b = zero;
-        __m256i acc1_b = zero;
-        const uint32_t* ft_out_32 = reinterpret_cast<const uint32_t*>(ft_out.data());
-        const int8_t* fc0_wt_base = ls.fc0_weights_t.data();
-
-        size_t k = 0;
-        for (; k + 1 < nnz_cnt; k += 2) {
-            const size_t c0 = nnz[k];
-            const size_t c1 = nnz[k + 1];
-            const __m256i in0 = _mm256_set1_epi32(static_cast<int32_t>(ft_out_32[c0]));
-            const __m256i in1 = _mm256_set1_epi32(static_cast<int32_t>(ft_out_32[c1]));
-            const int8_t* wp0 = fc0_wt_base + (c0 << 6U);
-            const int8_t* wp1 = fc0_wt_base + (c1 << 6U);
-            const __m256i w00 = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp0));
-            const __m256i w01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp0 + 32));
-            const __m256i w10 = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp1));
-            const __m256i w11 = _mm256_load_si256(reinterpret_cast<const __m256i*>(wp1 + 32));
-            acc0_a = _mm256_add_epi32(acc0_a, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, w00), ones));
-            acc1_a = _mm256_add_epi32(acc1_a, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, w01), ones));
-            acc0_b = _mm256_add_epi32(acc0_b, _mm256_madd_epi16(_mm256_maddubs_epi16(in1, w10), ones));
-            acc1_b = _mm256_add_epi32(acc1_b, _mm256_madd_epi16(_mm256_maddubs_epi16(in1, w11), ones));
-        }
-        if (k < nnz_cnt) {
-            const size_t c0 = nnz[k];
-            const __m256i in0 = _mm256_set1_epi32(static_cast<int32_t>(ft_out_32[c0]));
-            const int8_t* wp0 = fc0_wt_base + (c0 << 6U);
-            acc0_a = _mm256_add_epi32(acc0_a, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp0))), ones));
-            acc1_a = _mm256_add_epi32(acc1_a, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, _mm256_load_si256(reinterpret_cast<const __m256i*>(wp0 + 32))), ones));
-        }
-
-        const __m256i acc0 = _mm256_srai_epi32(_mm256_add_epi32(acc0_a, acc0_b), kFc0WeightShift);
-        const __m256i acc1 = _mm256_srai_epi32(_mm256_add_epi32(acc1_a, acc1_b), kFc0WeightShift);
-
-        // Extract l1_skip = fc0_out[14] - fc0_out[15] directly from register with zero stack round-trip
-        const int32_t l1_skip = _mm256_extract_epi32(acc1, 6) - _mm256_extract_epi32(acc1, 7);
-
-        const __m256i max127   = _mm256_set1_epi16(127);
-        const __m256i max128   = _mm256_set1_epi16(128);
-        const __m256i min_n128 = _mm256_set1_epi16(-128);
-
-        // Dual-activation concatenation l1x_: [ clamp((fc0_out^2) >> 7, 0, 127), clamp(fc0_out, 0, 127) ]
-        // Matches layer_stacks.py: square first (preserving negative branch) then clamp to 127; symmetric clamp to [-128, 128] prevents int16 overflow.
-        const __m256i fc0_16   = _mm256_permute4x64_epi64(_mm256_packs_epi32(acc0, acc1), 0b11011000);
-        const __m256i fc0_clip = _mm256_min_epi16(_mm256_max_epi16(fc0_16, zero), max127);
-        const __m256i fc0_sym  = _mm256_min_epi16(_mm256_max_epi16(fc0_16, min_n128), max128);
-        const __m256i fc0_sqr  = _mm256_min_epi16(_mm256_srli_epi16(_mm256_mullo_epi16(fc0_sym, fc0_sym), 7), max127);
-        const __m256i fc0_act_vec = _mm256_permute4x64_epi64(_mm256_packus_epi16(fc0_sqr, fc0_clip), 0b11011000);
-
-        // 4. fc_1 (32 -> 32): register-assembled outputs (avoids 16B store -> 32B load forwarding stalls) with aligned loads
-        auto compute_fc1_4 = [&](size_t o) noexcept -> __m128i {
-            const int8_t* w_ptr = &ls.fc1_weights[o * kFc1InDims];
-            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(fc0_act_vec, _mm256_load_si256(reinterpret_cast<const __m256i*>(w_ptr))), ones);
-            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(fc0_act_vec, _mm256_load_si256(reinterpret_cast<const __m256i*>(w_ptr + 32))), ones);
-            const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(fc0_act_vec, _mm256_load_si256(reinterpret_cast<const __m256i*>(w_ptr + 64))), ones);
-            const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(fc0_act_vec, _mm256_load_si256(reinterpret_cast<const __m256i*>(w_ptr + 96))), ones);
-
-            const __m256i h01   = _mm256_hadd_epi32(p0, p1);
-            const __m256i h23   = _mm256_hadd_epi32(p2, p3);
-            const __m256i h0123 = _mm256_hadd_epi32(h01, h23);
-
-            __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(h0123), _mm256_extracti128_si256(h0123, 1));
-            sum4 = _mm_add_epi32(sum4, _mm_load_si128(reinterpret_cast<const __m128i*>(&ls.fc1_biases[o])));
-            return _mm_srai_epi32(sum4, kFc1WeightShift);
         };
 
-        const __m256i f1_0 = _mm256_set_m128i(compute_fc1_4(4),  compute_fc1_4(0));
-        const __m256i f1_1 = _mm256_set_m128i(compute_fc1_4(12), compute_fc1_4(8));
-        const __m256i f1_2 = _mm256_set_m128i(compute_fc1_4(20), compute_fc1_4(16));
-        const __m256i f1_3 = _mm256_set_m128i(compute_fc1_4(28), compute_fc1_4(24));
-
-        const __m256i f1_16_lo = _mm256_permute4x64_epi64(_mm256_packs_epi32(f1_0, f1_1), 0b11011000);
-        const __m256i f1_16_hi = _mm256_permute4x64_epi64(_mm256_packs_epi32(f1_2, f1_3), 0b11011000);
-
-        const __m256i f1_clip_lo = _mm256_min_epi16(_mm256_max_epi16(f1_16_lo, zero), max127);
-        const __m256i f1_clip_hi = _mm256_min_epi16(_mm256_max_epi16(f1_16_hi, zero), max127);
-
-        const __m256i f1_sym_lo = _mm256_min_epi16(_mm256_max_epi16(f1_16_lo, min_n128), max128);
-        const __m256i f1_sym_hi = _mm256_min_epi16(_mm256_max_epi16(f1_16_hi, min_n128), max128);
-        const __m256i f1_sqr_lo = _mm256_min_epi16(_mm256_srli_epi16(_mm256_mullo_epi16(f1_sym_lo, f1_sym_lo), 7), max127);
-        const __m256i f1_sqr_hi = _mm256_min_epi16(_mm256_srli_epi16(_mm256_mullo_epi16(f1_sym_hi, f1_sym_hi), 7), max127);
-
-        const __m256i fc1_sqr_vec  = _mm256_permute4x64_epi64(_mm256_packus_epi16(f1_sqr_lo, f1_sqr_hi), 0b11011000);
-        const __m256i fc1_clip_vec = _mm256_permute4x64_epi64(_mm256_packus_epi16(f1_clip_lo, f1_clip_hi), 0b11011000);
-
-        // 5. fc_2 (96 -> 1): three 32-byte aligned AVX2 dot products
-        const __m256i fw0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&ls.fc2_weights[0]));
-        const __m256i fw1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&ls.fc2_weights[32]));
-        const __m256i fw2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&ls.fc2_weights[64]));
-
-        __m256i fc2_acc = _mm256_madd_epi16(_mm256_maddubs_epi16(fc0_act_vec, fw0), ones);
-        fc2_acc = _mm256_add_epi32(fc2_acc, _mm256_madd_epi16(_mm256_maddubs_epi16(fc1_sqr_vec, fw1), ones));
-        fc2_acc = _mm256_add_epi32(fc2_acc, _mm256_madd_epi16(_mm256_maddubs_epi16(fc1_clip_vec, fw2), ones));
-
-        __m128i fc2_128 = _mm_add_epi32(_mm256_castsi256_si128(fc2_acc), _mm256_extracti128_si256(fc2_acc, 1));
-        fc2_128 = _mm_add_epi32(fc2_128, _mm_shuffle_epi32(fc2_128, _MM_SHUFFLE(1, 0, 3, 2)));
-        fc2_128 = _mm_add_epi32(fc2_128, _mm_shuffle_epi32(fc2_128, _MM_SHUFFLE(2, 3, 0, 1)));
-        const int32_t fc2_sum = ls.fc2_bias + _mm_cvtsi128_si32(fc2_128);
+        sum = hsum_epi32_to_i64(sum0) + hsum_epi32_to_i64(sum1)
+            + hsum_epi32_to_i64(sum2) + hsum_epi32_to_i64(sum3);
 #else
-        alignas(64) std::array<int32_t, kFc0OutDims> fc0_raw{};
-        for (size_t o = 0; o < kFc0OutDims; ++o) {
-            int32_t sum = ls.fc0_biases[o];
-            const int8_t* w_row = &ls.fc0_weights[o * kFc0InDims];
-            for (size_t i = 0; i < kFc0InDims; ++i) {
-                sum += static_cast<int32_t>(ft_out[i]) * static_cast<int32_t>(w_row[i]);
-            }
-            fc0_raw[o] = sum >> kFc0WeightShift;
-        }
-        const int32_t l1_skip = fc0_raw[14] - fc0_raw[15];
-
-        // Dual-activation concatenation l1x_: [ clamp((fc0_out^2) >> 7, 0, 127), clamp(fc0_out, 0, 127) ] -> 32-dim fc0_act
-        alignas(64) std::array<uint8_t, kFc1InDims> fc0_act{};
-        for (size_t i = 0; i < kFc0OutDims; ++i) {
-            const int32_t sym = std::clamp<int32_t>(fc0_raw[i], -128, 128);
-            const int32_t clipped = std::clamp<int32_t>(fc0_raw[i], 0, 127);
-            fc0_act[i] = static_cast<uint8_t>(std::min<int32_t>(127, (sym * sym) >> 7)); // Sqr (preserves negative branch)
-            fc0_act[i + kFc0OutDims] = static_cast<uint8_t>(clipped);                     // CReLU
-        }
-
-        // 4. fc_1 (32 -> 32): int8_t weights + int32_t biases, output >> 6 (weight scale 64)
-        alignas(64) std::array<int32_t, kFc1OutDims> fc1_raw{};
-        for (size_t o = 0; o < kFc1OutDims; ++o) {
-            int32_t sum = ls.fc1_biases[o];
-            const int8_t* w_row = &ls.fc1_weights[o * kFc1InDims];
-            for (size_t i = 0; i < kFc1InDims; ++i) {
-                sum += static_cast<int32_t>(fc0_act[i]) * static_cast<int32_t>(w_row[i]);
-            }
-            fc1_raw[o] = sum >> kFc1WeightShift;
-        }
-
-        // Matches layer_stacks.py: l3_input = torch.cat([l1x_, l2x_], dim=1)
-        alignas(64) std::array<uint8_t, kFc2InDims> fc2_in{};
-        for (size_t i = 0; i < kFc1InDims; ++i) {
-            fc2_in[i] = fc0_act[i];
-        }
-        for (size_t i = 0; i < kFc1OutDims; ++i) {
-            const int32_t sym = std::clamp<int32_t>(fc1_raw[i], -128, 128);
-            const int32_t clipped = std::clamp<int32_t>(fc1_raw[i], 0, 127);
-            fc2_in[32 + i] = static_cast<uint8_t>(std::min<int32_t>(127, (sym * sym) >> 7));
-            fc2_in[32 + kFc1OutDims + i] = static_cast<uint8_t>(clipped);
-        }
-
-        // 5. fc_2 (96 -> 1): int8_t weights + int32_t bias
-        int32_t fc2_sum = ls.fc2_bias;
-        for (size_t i = 0; i < kFc2InDims; ++i) {
-            fc2_sum += static_cast<int32_t>(fc2_in[i]) * static_cast<int32_t>(ls.fc2_weights[i]);
+        for (size_t i = 0; i < kFtHalfDims; ++i) {
+            const int64_t u = static_cast<int64_t>(std::clamp<int32_t>(us_acc[i],   0, kQA));
+            const int64_t t = static_cast<int64_t>(std::clamp<int32_t>(them_acc[i], 0, kQA));
+            sum += u * u * static_cast<int64_t>(us_w[i]);
+            sum += t * t * static_cast<int64_t>(them_w[i]);
         }
 #endif
 
-        // Align scales to 16384: combined = fc2_sum + (l1_skip << 7)
-        // Internal evaluation score = static_cast<int>((static_cast<int64_t>(combined) * 600) / 16384)
-        // (UCI centipawn display normalization is applied later in uci.hpp.)
-        const int32_t combined = fc2_sum + (l1_skip << kSkipScaleShift);
-        int cp = static_cast<int>((static_cast<int64_t>(combined) * kNnue2ScoreInt) / kOutputScale);
+        int cp = static_cast<int>(
+            ((sum / static_cast<int64_t>(kQA)) + static_cast<int64_t>(params_->out_biases[static_cast<size_t>(bucket)]))
+            * kEvalScale / (static_cast<int64_t>(kQA) * static_cast<int64_t>(kQB)));
 
         // Endgame scale factor adjustment
         const int scale = calculate_endgame_scale_factor(pos);
@@ -1320,40 +1171,10 @@ public:
     }
 
     [[nodiscard]] const NetworkParameters& parameters() const noexcept { return *params_; }
-
-public:
     [[nodiscard]] bool is_network_loaded() const noexcept { return network_loaded_; }
 
-private:
-    std::unique_ptr<NetworkParameters> params_;
-    bool                               network_loaded_ = false;
-    uint64_t                           network_id_ = 1ULL;
-
-    void pack_fc0_weights() noexcept {
-        // Under AVX2, pre-reorder 4-byte column blocks in _mm256_packus_epi16 natural lane order [0,1,4,5,2,3,6,7] to avoid 32 vpermq ops during inference
-        constexpr size_t kPackusOrder[8] = { 0, 1, 4, 5, 2, 3, 6, 7 };
-        for (size_t b = 0; b < kNumLsBuckets; ++b) {
-            auto& ls = params_->buckets[b];
-            for (size_t c = 0; c < kFc0InDims / 4; ++c) {
-#if defined(__AVX2__)
-                const size_t src_c = (c & ~size_t(7)) | kPackusOrder[c & 7U];
-#else
-                const size_t src_c = c;
-#endif
-                for (size_t o = 0; o < kFc0OutDims; ++o) {
-                    const size_t dst_base = c * 64U + o * 4U;
-                    const size_t src_base = o * kFc0InDims + src_c * 4U;
-                    for (size_t j = 0; j < 4; ++j) {
-                        ls.fc0_weights_t[dst_base + j] = ls.fc0_weights[src_base + j];
-                    }
-                }
-            }
-        }
-    }
-
-    public:
-        // Zero-copy single-pass vectorized fused kernel: reads baseline from src, applies sub(removed) + add(added), and writes directly to dst
-        void apply_delta_perspective(
+    // Zero-copy single-pass vectorized fused kernel: reads baseline from src, applies sub(removed) + add(added), and writes directly to dst
+    void apply_delta_perspective(
         Color perspective,
         Square ksq,
         int bucket,
@@ -1363,49 +1184,10 @@ private:
     {
         // Quiet moves and quiet promotions (1 removed, 1 added): 128-dim aligned single-pass fused pipeline
         if (df.num_removed == 1 && df.num_added == 1) {
-            const int feat_rem0 = k32h3_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq);
-            const int8_t* w_rem0 = &params_->ft_weights[static_cast<size_t>(feat_rem0) * kFtHalfDims];
-            const int feat_add0 = k32h3_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq);
-            const int8_t* w_add0 = &params_->ft_weights[static_cast<size_t>(feat_add0) * kFtHalfDims];
-
-#if defined(__AVX2__)
-            for (size_t i = 0; i < kFtHalfDims; i += 128) {
-                for (size_t u = 0; u < 128; u += 64) {
-                    const size_t idx = i + u;
-                    __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[idx]));
-                    __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[idx + 16]));
-                    __m256i s2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[idx + 32]));
-                    __m256i s3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[idx + 48]));
-                    __m256i wr0 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem0[idx])));
-                    __m256i wr1 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem0[idx + 16])));
-                    __m256i wr2 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem0[idx + 32])));
-                    __m256i wr3 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem0[idx + 48])));
-                    __m256i wa0 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add0[idx])));
-                    __m256i wa1 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add0[idx + 16])));
-                    __m256i wa2 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add0[idx + 32])));
-                    __m256i wa3 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add0[idx + 48])));
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[idx]),      _mm256_add_epi16(_mm256_sub_epi16(s0, wr0), wa0));
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[idx + 16]), _mm256_add_epi16(_mm256_sub_epi16(s1, wr1), wa1));
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[idx + 32]), _mm256_add_epi16(_mm256_sub_epi16(s2, wr2), wa2));
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[idx + 48]), _mm256_add_epi16(_mm256_sub_epi16(s3, wr3), wa3));
-                }
-            }
-#else
-            for (size_t i = 0; i < kFtHalfDims; ++i) {
-                dst[i] = static_cast<int16_t>(src[i] - static_cast<int16_t>(w_rem0[i]) + static_cast<int16_t>(w_add0[i]));
-            }
-#endif
-            return;
-        }
-
-        // Standard captures, capture-promotions, and en passant captures (2 removed, 1 added): single-pass aligned AVX2 fused pipeline
-        if (df.num_removed == 2 && df.num_added == 1) {
-            const int feat_rem0 = k32h3_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq);
-            const int8_t* w_rem0 = &params_->ft_weights[static_cast<size_t>(feat_rem0) * kFtHalfDims];
-            const int feat_rem1 = k32h3_index(perspective, ksq, bucket, df.removed[1].piece, df.removed[1].sq);
-            const int8_t* w_rem1 = &params_->ft_weights[static_cast<size_t>(feat_rem1) * kFtHalfDims];
-            const int feat_add0 = k32h3_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq);
-            const int8_t* w_add0 = &params_->ft_weights[static_cast<size_t>(feat_add0) * kFtHalfDims];
+            const int feat_rem0 = bullet_feature_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq);
+            const int16_t* w_rem0 = &params_->ft_weights[static_cast<size_t>(feat_rem0) * kFtHalfDims];
+            const int feat_add0 = bullet_feature_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq);
+            const int16_t* w_add0 = &params_->ft_weights[static_cast<size_t>(feat_add0) * kFtHalfDims];
 
 #if defined(__AVX2__)
             for (size_t i = 0; i < kFtHalfDims; i += 64) {
@@ -1413,18 +1195,54 @@ private:
                 __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
                 __m256i s2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 32]));
                 __m256i s3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 48]));
-                __m256i r00 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem0[i])));
-                __m256i r01 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem0[i + 16])));
-                __m256i r02 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem0[i + 32])));
-                __m256i r03 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem0[i + 48])));
-                __m256i r10 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem1[i])));
-                __m256i r11 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem1[i + 16])));
-                __m256i r12 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem1[i + 32])));
-                __m256i r13 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem1[i + 48])));
-                __m256i a00 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add0[i])));
-                __m256i a01 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add0[i + 16])));
-                __m256i a02 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add0[i + 32])));
-                __m256i a03 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add0[i + 48])));
+                __m256i wr0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i]));
+                __m256i wr1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 16]));
+                __m256i wr2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 32]));
+                __m256i wr3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 48]));
+                __m256i wa0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i]));
+                __m256i wa1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 16]));
+                __m256i wa2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 32]));
+                __m256i wa3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 48]));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),      _mm256_add_epi16(_mm256_sub_epi16(s0, wr0), wa0));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]), _mm256_add_epi16(_mm256_sub_epi16(s1, wr1), wa1));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 32]), _mm256_add_epi16(_mm256_sub_epi16(s2, wr2), wa2));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 48]), _mm256_add_epi16(_mm256_sub_epi16(s3, wr3), wa3));
+            }
+#else
+            for (size_t i = 0; i < kFtHalfDims; ++i) {
+                dst[i] = static_cast<int16_t>(src[i] - w_rem0[i] + w_add0[i]);
+            }
+#endif
+            return;
+        }
+
+        // Standard captures, capture-promotions, and en passant captures (2 removed, 1 added): single-pass aligned AVX2 fused pipeline
+        if (df.num_removed == 2 && df.num_added == 1) {
+            const int feat_rem0 = bullet_feature_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq);
+            const int16_t* w_rem0 = &params_->ft_weights[static_cast<size_t>(feat_rem0) * kFtHalfDims];
+            const int feat_rem1 = bullet_feature_index(perspective, ksq, bucket, df.removed[1].piece, df.removed[1].sq);
+            const int16_t* w_rem1 = &params_->ft_weights[static_cast<size_t>(feat_rem1) * kFtHalfDims];
+            const int feat_add0 = bullet_feature_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq);
+            const int16_t* w_add0 = &params_->ft_weights[static_cast<size_t>(feat_add0) * kFtHalfDims];
+
+#if defined(__AVX2__)
+            for (size_t i = 0; i < kFtHalfDims; i += 64) {
+                __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
+                __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
+                __m256i s2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 32]));
+                __m256i s3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 48]));
+                __m256i r00 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i]));
+                __m256i r01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 16]));
+                __m256i r02 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 32]));
+                __m256i r03 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 48]));
+                __m256i r10 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i]));
+                __m256i r11 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 16]));
+                __m256i r12 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 32]));
+                __m256i r13 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 48]));
+                __m256i a00 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i]));
+                __m256i a01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 16]));
+                __m256i a02 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 32]));
+                __m256i a03 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 48]));
                 _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),      _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s0, r00), r10), a00));
                 _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s1, r01), r11), a01));
                 _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 32]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s2, r02), r12), a02));
@@ -1432,39 +1250,36 @@ private:
             }
 #else
             for (size_t i = 0; i < kFtHalfDims; ++i) {
-                dst[i] = static_cast<int16_t>(
-                    src[i] - static_cast<int16_t>(w_rem0[i]) - static_cast<int16_t>(w_rem1[i]) + static_cast<int16_t>(w_add0[i]));
+                dst[i] = static_cast<int16_t>(src[i] - w_rem0[i] - w_rem1[i] + w_add0[i]);
             }
 #endif
             return;
         }
 
-        // Castling (2 removed, 2 added): single-pass fused write (reduces 5 passes over 2 KB to 1 pass)
+        // Castling (2 removed, 2 added): single-pass fused write
         if (df.num_removed == 2 && df.num_added == 2) {
-            const int8_t* w_rem0 = &params_->ft_weights[static_cast<size_t>(k32h3_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq)) * kFtHalfDims];
-            const int8_t* w_rem1 = &params_->ft_weights[static_cast<size_t>(k32h3_index(perspective, ksq, bucket, df.removed[1].piece, df.removed[1].sq)) * kFtHalfDims];
-            const int8_t* w_add0 = &params_->ft_weights[static_cast<size_t>(k32h3_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq)) * kFtHalfDims];
-            const int8_t* w_add1 = &params_->ft_weights[static_cast<size_t>(k32h3_index(perspective, ksq, bucket, df.added[1].piece, df.added[1].sq)) * kFtHalfDims];
+            const int16_t* w_rem0 = &params_->ft_weights[static_cast<size_t>(bullet_feature_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq)) * kFtHalfDims];
+            const int16_t* w_rem1 = &params_->ft_weights[static_cast<size_t>(bullet_feature_index(perspective, ksq, bucket, df.removed[1].piece, df.removed[1].sq)) * kFtHalfDims];
+            const int16_t* w_add0 = &params_->ft_weights[static_cast<size_t>(bullet_feature_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq)) * kFtHalfDims];
+            const int16_t* w_add1 = &params_->ft_weights[static_cast<size_t>(bullet_feature_index(perspective, ksq, bucket, df.added[1].piece, df.added[1].sq)) * kFtHalfDims];
 #if defined(__AVX2__)
             for (size_t i = 0; i < kFtHalfDims; i += 32) {
                 __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
                 __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
-                s0 = _mm256_sub_epi16(s0, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem0[i]))));
-                s1 = _mm256_sub_epi16(s1, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem0[i + 16]))));
-                s0 = _mm256_sub_epi16(s0, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem1[i]))));
-                s1 = _mm256_sub_epi16(s1, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_rem1[i + 16]))));
-                s0 = _mm256_add_epi16(s0, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add0[i]))));
-                s1 = _mm256_add_epi16(s1, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add0[i + 16]))));
-                s0 = _mm256_add_epi16(s0, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add1[i]))));
-                s1 = _mm256_add_epi16(s1, _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_add1[i + 16]))));
+                s0 = _mm256_sub_epi16(s0, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i])));
+                s1 = _mm256_sub_epi16(s1, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 16])));
+                s0 = _mm256_sub_epi16(s0, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i])));
+                s1 = _mm256_sub_epi16(s1, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 16])));
+                s0 = _mm256_add_epi16(s0, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i])));
+                s1 = _mm256_add_epi16(s1, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 16])));
+                s0 = _mm256_add_epi16(s0, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add1[i])));
+                s1 = _mm256_add_epi16(s1, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add1[i + 16])));
                 _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),      s0);
                 _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]), s1);
             }
 #else
             for (size_t i = 0; i < kFtHalfDims; ++i) {
-                dst[i] = static_cast<int16_t>(
-                    src[i] - static_cast<int16_t>(w_rem0[i]) - static_cast<int16_t>(w_rem1[i])
-                           + static_cast<int16_t>(w_add0[i]) + static_cast<int16_t>(w_add1[i]));
+                dst[i] = static_cast<int16_t>(src[i] - w_rem0[i] - w_rem1[i] + w_add0[i] + w_add1[i]);
             }
 #endif
             return;
@@ -1473,32 +1288,32 @@ private:
         // Generic fallback (e.g. 0 removed / 0 added): copies src only when needed
         dst = src;
         for (size_t r = 0; r < df.num_removed; ++r) {
-            const int feat_idx = k32h3_index(perspective, ksq, bucket, df.removed[r].piece, df.removed[r].sq);
-            const int8_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+            const int feat_idx = bullet_feature_index(perspective, ksq, bucket, df.removed[r].piece, df.removed[r].sq);
+            const int16_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
 #if defined(__AVX2__)
             for (size_t i = 0; i < kFtHalfDims; i += 16) {
                 __m256i d = _mm256_load_si256(reinterpret_cast<const __m256i*>(&dst[i]));
-                __m256i w16 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_row[i])));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]), _mm256_sub_epi16(d, w16));
+                __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i]));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]), _mm256_sub_epi16(d, w));
             }
 #else
             for (size_t i = 0; i < kFtHalfDims; ++i) {
-                dst[i] = static_cast<int16_t>(dst[i] - static_cast<int16_t>(w_row[i]));
+                dst[i] = static_cast<int16_t>(dst[i] - w_row[i]);
             }
 #endif
         }
         for (size_t a = 0; a < df.num_added; ++a) {
-            const int feat_idx = k32h3_index(perspective, ksq, bucket, df.added[a].piece, df.added[a].sq);
-            const int8_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+            const int feat_idx = bullet_feature_index(perspective, ksq, bucket, df.added[a].piece, df.added[a].sq);
+            const int16_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
 #if defined(__AVX2__)
             for (size_t i = 0; i < kFtHalfDims; i += 16) {
                 __m256i d = _mm256_load_si256(reinterpret_cast<const __m256i*>(&dst[i]));
-                __m256i w16 = _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(&w_row[i])));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]), _mm256_add_epi16(d, w16));
+                __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i]));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]), _mm256_add_epi16(d, w));
             }
 #else
             for (size_t i = 0; i < kFtHalfDims; ++i) {
-                dst[i] = static_cast<int16_t>(dst[i] + static_cast<int16_t>(w_row[i]));
+                dst[i] = static_cast<int16_t>(dst[i] + w_row[i]);
             }
 #endif
         }
@@ -1515,12 +1330,11 @@ private:
         // Forward make_move: subtract removed, add added
         // Reverse undo_move: add removed, subtract added
         for (size_t r = 0; r < df.num_removed; ++r) {
-            const int feat_idx = k32h3_index(perspective, ksq, bucket, df.removed[r].piece, df.removed[r].sq);
-            const int8_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+            const int feat_idx = bullet_feature_index(perspective, ksq, bucket, df.removed[r].piece, df.removed[r].sq);
+            const int16_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
 #if defined(__AVX2__)
             for (size_t i = 0; i < kFtHalfDims; i += 16) {
-                __m128i w8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_row[i]));
-                __m256i w16 = _mm256_cvtepi8_epi16(w8);
+                __m256i w16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i]));
                 __m256i a16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&acc_vec[i]));
                 a16 = (!reverse) ? _mm256_sub_epi16(a16, w16) : _mm256_add_epi16(a16, w16);
                 _mm256_store_si256(reinterpret_cast<__m256i*>(&acc_vec[i]), a16);
@@ -1528,24 +1342,23 @@ private:
 #else
             if (!reverse) {
                 for (size_t i = 0; i < kFtHalfDims; ++i) {
-                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] - static_cast<int16_t>(w_row[i]));
+                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] - w_row[i]);
                 }
             }
             else {
                 for (size_t i = 0; i < kFtHalfDims; ++i) {
-                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] + static_cast<int16_t>(w_row[i]));
+                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] + w_row[i]);
                 }
             }
 #endif
         }
 
         for (size_t a = 0; a < df.num_added; ++a) {
-            const int feat_idx = k32h3_index(perspective, ksq, bucket, df.added[a].piece, df.added[a].sq);
-            const int8_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+            const int feat_idx = bullet_feature_index(perspective, ksq, bucket, df.added[a].piece, df.added[a].sq);
+            const int16_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
 #if defined(__AVX2__)
             for (size_t i = 0; i < kFtHalfDims; i += 16) {
-                __m128i w8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&w_row[i]));
-                __m256i w16 = _mm256_cvtepi8_epi16(w8);
+                __m256i w16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i]));
                 __m256i a16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&acc_vec[i]));
                 a16 = (!reverse) ? _mm256_add_epi16(a16, w16) : _mm256_sub_epi16(a16, w16);
                 _mm256_store_si256(reinterpret_cast<__m256i*>(&acc_vec[i]), a16);
@@ -1553,84 +1366,239 @@ private:
 #else
             if (!reverse) {
                 for (size_t i = 0; i < kFtHalfDims; ++i) {
-                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] + static_cast<int16_t>(w_row[i]));
+                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] + w_row[i]);
                 }
             }
             else {
                 for (size_t i = 0; i < kFtHalfDims; ++i) {
-                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] - static_cast<int16_t>(w_row[i]));
+                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] - w_row[i]);
                 }
             }
 #endif
         }
     }
+
+private:
+    std::unique_ptr<NetworkParameters> params_;
+    bool                               network_loaded_ = false;
+    uint64_t                           network_id_ = 1ULL;
 };
 
 } // namespace valkyrie::nnue
 
 // ============================================================================
 // 5. Standalone NNUE Self-Test Entry Point (compiled when VALKYRIE_STAGE3_MAIN is defined)
-//    g++ -std=c++20 -O3 -march=native -Wall -Wextra -Wpedantic -Werror -x c++ -DVALKYRIE_STAGE3_MAIN nnue.hpp -o nnue_test
+//    clang++ -std=c++20 -O3 -march=znver3 -Wall -Wextra -Wpedantic -Werror -x c++ -DVALKYRIE_STAGE3_MAIN nnue.hpp -o nnue_test
 // ============================================================================
 #ifdef VALKYRIE_STAGE3_MAIN
+#include <cstdio>
+#include <filesystem>
+#include <cstdlib>
+
 int main(int argc, char* argv[]) {
     using namespace valkyrie;
 
-    static_assert((nnue::kFeatureHash ^ (1024U * 2U)) == nnue::kFtHash, "FT_HASH mismatch");
-    static_assert((nnue::kFtHash ^ nnue::kFcHash) == nnue::kNetHash,   "NET_HASH mismatch");
+    auto require = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "[FAIL] " << msg << "\n";
+            std::exit(1);
+        }
+    };
 
-    std::cout << "=== Valkyrie C++20 Engine (nnue.hpp) - Stage 3 HalfKAv2 1024x2 NNUE Self-Test ===\n";
-    std::cout << "VERSION      : 0x" << std::hex << nnue::kVersion     << "\n";
-    std::cout << "FEATURE_HASH : 0x" << std::hex << nnue::kFeatureHash << "\n";
-    std::cout << "FT_HASH      : 0x" << std::hex << nnue::kFtHash      << "\n";
-    std::cout << "FC_HASH      : 0x" << std::hex << nnue::kFcHash      << "\n";
-    std::cout << "NET_HASH     : 0x" << std::hex << nnue::kNetHash     << std::dec << "\n";
-    std::cout << "Target Bytes : " << nnue::kExpectedFileSize << " bytes (45,056 x 1024 int8 FT)\n";
+    std::cout << "=== SparkFish C++20 Engine (nnue.hpp) - Bullet 1.0 (768x16hm)->1024x2->1x8 Self-Test ===\n";
+    std::cout << "Raw Size    : " << nnue::kRawFileSize << " bytes\n";
+    std::cout << "Padded Size : " << nnue::kPaddedFileSize << " bytes (64B Bullet alignment)\n";
 
     nnue::Evaluator evaluator;
 
-    // Load the .nnue file passed on the command line; otherwise write a temporary binary .nnue file for self-test verification
-    const std::string net_path = (argc > 1) ? argv[1] : "/tmp/valkyrie_test_net.nnue";
-    if (argc <= 1) {
-        const bool saved = evaluator.save_network(net_path);
-        assert(saved);
+    // 1. Verify save_network + load_network (raw 25,200,656 B) and load_network_from_memory (64B-padded 25,200,704 B)
+    const bool use_temp = (argc <= 1);
+    const std::string net_path = use_temp
+        ? (std::filesystem::temp_directory_path() / "sparkfish_bullet_test.nnue").string()
+        : std::string(argv[1]);
+    if (use_temp) {
+        require(evaluator.save_network(net_path), "save_network failed");
+    }
+    require(evaluator.load_network(net_path), "load_network failed");
+    require(evaluator.is_network_loaded(), "is_network_loaded should be true after load_network");
+    std::cout << "[PASS] Raw load_network(\"" << net_path << "\") verified\n";
+
+    if (use_temp) {
+        std::ifstream ifs(net_path, std::ios::binary);
+        std::vector<uint8_t> padded(nnue::kPaddedFileSize, 0);
+        ifs.read(reinterpret_cast<char*>(padded.data()), static_cast<std::streamsize>(nnue::kRawFileSize));
+        require(ifs.gcount() == static_cast<std::streamsize>(nnue::kRawFileSize), "temp file raw read mismatch");
+        constexpr char kPadTag[] = "bullet";
+        for (size_t i = nnue::kRawFileSize; i < nnue::kPaddedFileSize; ++i) {
+            padded[i] = static_cast<uint8_t>(kPadTag[(i - nnue::kRawFileSize) % 6U]);
+        }
+        require(evaluator.load_network_from_memory(padded.data(), padded.size()), "padded 64B load_network_from_memory failed");
+        require(!evaluator.load_network_from_memory(padded.data(), nnue::kRawFileSize - 2), "invalid size should be rejected");
+        require(evaluator.load_network_from_memory(padded.data(), padded.size()), "reload padded network failed");
+        std::error_code ec;
+        std::filesystem::remove(net_path, ec);
+        std::cout << "[PASS] 64B-padded Bullet load_network_from_memory (25,200,704 B) verified\n";
     }
 
-    const bool loaded = evaluator.load_network(net_path);
-    std::cout << "load_network(\"" << net_path << "\") : " << (loaded ? "SUCCESS" : "FAILED") << "\n";
-    assert(loaded);
+    auto scalar_eval_ref = [&](const Position& p, const nnue::Accumulator& a) -> int {
+        const Color us = p.side_to_move();
+        const auto& u_acc = a[us];
+        const auto& t_acc = a[~us];
+        const int ob = nnue::select_output_bucket(p.occupancy().popcount());
+        const auto& ow = evaluator.parameters().out_weights[static_cast<size_t>(ob)];
+        int64_t sum = 0;
+        for (size_t i = 0; i < nnue::kFtHalfDims; ++i) {
+            const int64_t u = std::clamp<int32_t>(u_acc[i], 0, nnue::kQA);
+            const int64_t t = std::clamp<int32_t>(t_acc[i], 0, nnue::kQA);
+            sum += u * u * static_cast<int64_t>(ow[i]);
+            sum += t * t * static_cast<int64_t>(ow[i + nnue::kFtHalfDims]);
+        }
+        int cp = static_cast<int>(
+            ((sum / nnue::kQA) + static_cast<int64_t>(evaluator.parameters().out_biases[static_cast<size_t>(ob)]))
+            * nnue::kEvalScale / (static_cast<int64_t>(nnue::kQA) * nnue::kQB));
+        const int sc = nnue::calculate_endgame_scale_factor(p);
+        if (sc < 64) cp = (cp * sc) / 64;
+        return cp;
+    };
 
+    // 2. Startpos + 1. e4 e5 incremental & undo verification + AVX2 vs scalar reference parity
     Position pos;
-    const bool fen_ok = pos.set_from_fen(Position::kStartFEN);
-    assert(fen_ok);
-
+    require(pos.set_from_fen(Position::kStartFEN), "startpos FEN parse failed");
     nnue::Accumulator acc{};
     evaluator.refresh_accumulator(pos, acc);
-
     const int start_cp = evaluator.evaluate(pos, acc);
-    std::cout << "Startpos Static Eval : " << start_cp << " cp (LayerStack Bucket = "
-              << nnue::select_layer_stack_bucket(pos.occupancy().popcount()) << ")\n";
+    require(start_cp == scalar_eval_ref(pos, acc), "AVX2 vs scalar eval mismatch on startpos");
+    std::cout << "[PASS] Startpos eval = " << start_cp << " (output bucket = "
+              << nnue::select_output_bucket(pos.occupancy().popcount()) << ", AVX2 == scalar)\n";
 
-    // Verify incremental make_move_with_nnue / undo_move_with_nnue matches full refresh_accumulator bit-for-bit
     StateInfo st1{}, st2{};
     const Move m1(Square::e2, Square::e4, MoveFlag::DoublePawnPush);
     const Move m2(Square::e7, Square::e5, MoveFlag::DoublePawnPush);
-
     evaluator.make_move_with_nnue(pos, m1, st1, acc);
     evaluator.make_move_with_nnue(pos, m2, st2, acc);
-
-    nnue::Accumulator scratch_acc{};
-    evaluator.refresh_accumulator(pos, scratch_acc);
-    assert(acc.white == scratch_acc.white);
-    assert(acc.black == scratch_acc.black);
-    std::cout << "After 1. e4 e5 Eval  : " << evaluator.evaluate(pos, acc)
-              << " cp (Incremental == Scratch Acc: VERIFIED)\n";
-
+    nnue::Accumulator scratch{};
+    evaluator.refresh_accumulator(pos, scratch);
+    require(acc.white == scratch.white && acc.black == scratch.black, "1.e4 e5 incremental != full refresh");
+    require(evaluator.evaluate(pos, acc) == evaluator.evaluate(pos, scratch), "1.e4 e5 score mismatch");
     evaluator.undo_move_with_nnue(pos, m2, st2, acc);
     evaluator.undo_move_with_nnue(pos, m1, st1, acc);
-    assert(evaluator.evaluate(pos, acc) == start_cp);
-    std::cout << "After Undo Eval      : " << evaluator.evaluate(pos, acc) << " cp (Restored 100%)\n";
+    require(evaluator.evaluate(pos, acc) == start_cp, "undo did not restore startpos score");
+    std::cout << "[PASS] 1. e4 e5 incremental make/undo == full refresh\n";
 
+    // 3. Same-bucket, same-h_flip king move (quiet + capture): MUST take apply_delta_perspective and match full refresh byte-for-byte
+    {
+        // White King c3 -> d3: rank 2, files 2 & 3 -> both h_flip=0, bucket=9
+        require(!nnue::king_bucket_changed(Color::White, Square::c3, Square::d3), "c3->d3 must share bucket & h_flip");
+        require(nnue::bullet_king_bucket(Color::White, Square::c3) == 9, "c3 expected bucket 9");
+        require(nnue::bullet_king_bucket(Color::White, Square::d3) == 9, "d3 expected bucket 9");
+        // Black King f6 -> e6: rel rank 2, files 5 & 4 -> both h_flip=7, bucket=9
+        require(!nnue::king_bucket_changed(Color::Black, Square::f6, Square::e6), "f6->e6 must share bucket & h_flip");
+
+        Position kp;
+        require(kp.set_from_fen("r1bq1r2/pp2pppp/2n2k2/3p4/3P4/2Kp1N2/PP2PPPP/R1BQ1R2 w - - 0 10"), "same-bucket king FEN failed");
+        nnue::FinnyTable ft{};
+        nnue::Accumulator parent_acc{}, child_acc{}, in_place_acc{}, full_acc{};
+        evaluator.refresh_accumulator(kp, parent_acc, &ft);
+        in_place_acc = parent_acc;
+        const int orig_eval = evaluator.evaluate(kp, in_place_acc);
+
+        // 3a. Same-bucket, same-h_flip king capture: Kxd3 (c3 -> d3)
+        const Move kc_cap(Square::c3, Square::d3, MoveFlag::Capture);
+        const Color us = kp.side_to_move();
+        const Piece moved = kp.piece_on(Square::c3);
+        StateInfo kst{};
+        kp.make_move(kc_cap, kst);
+        const nnue::DirtyFeatures df = nnue::extract_dirty_features(us, moved, kc_cap, kst);
+        require(df.white_king_moved && df.num_removed == 2 && df.num_added == 1, "king capture dirty flags mismatch");
+        require(df.removed[0].piece == Piece::WhiteKing && df.removed[0].sq == Square::c3, "king old_sq missing in dirty");
+        require(df.added[0].piece == Piece::WhiteKing && df.added[0].sq == Square::d3, "king new_sq missing in dirty");
+
+        evaluator.update_on_make_move(kp, df, in_place_acc);
+        evaluator.update_on_make_move(kp, df, parent_acc, child_acc, &ft);
+        evaluator.refresh_accumulator(kp, full_acc);
+
+        require(in_place_acc.white == full_acc.white && in_place_acc.black == full_acc.black, "same-bucket king capture in-place acc mismatch");
+        require(child_acc.white == full_acc.white && child_acc.black == full_acc.black, "same-bucket king capture parent->child acc mismatch");
+        require(in_place_acc.white_king_sq == Square::d3 && child_acc.white_king_sq == Square::d3, "white_king_sq not updated to d3");
+        const int inc_eval = evaluator.evaluate(kp, child_acc);
+        const int ref_eval = evaluator.evaluate(kp, full_acc);
+        require(inc_eval == ref_eval && inc_eval == scalar_eval_ref(kp, full_acc), "same-bucket king capture eval mismatch");
+
+        // 3b. Black same-bucket, same-h_flip quiet king move: Kf6 -> Ke6
+        const Move bk_quiet(Square::f6, Square::e6, MoveFlag::Quiet);
+        StateInfo bkst{};
+        const Piece b_moved = kp.piece_on(Square::f6);
+        kp.make_move(bk_quiet, bkst);
+        const nnue::DirtyFeatures bdf = nnue::extract_dirty_features(Color::Black, b_moved, bk_quiet, bkst);
+        require(bdf.black_king_moved && bdf.removed[0].sq == Square::f6 && bdf.added[0].sq == Square::e6, "black king dirty mismatch");
+
+        nnue::Accumulator child2_acc{}, full2_acc{};
+        evaluator.update_on_make_move(kp, bdf, child_acc, child2_acc, &ft);
+        evaluator.update_on_make_move(kp, bdf, in_place_acc);
+        evaluator.refresh_accumulator(kp, full2_acc);
+        require(child2_acc.white == full2_acc.white && child2_acc.black == full2_acc.black, "black same-bucket king move acc mismatch");
+        require(in_place_acc.white == full2_acc.white && in_place_acc.black == full2_acc.black, "black same-bucket in-place acc mismatch");
+        require(evaluator.evaluate(kp, child2_acc) == evaluator.evaluate(kp, full2_acc), "black same-bucket eval mismatch");
+
+        // Undo both king moves and confirm exact restoration
+        kp.undo_move(bk_quiet, bkst);
+        evaluator.update_on_undo_move(kp, bdf, in_place_acc);
+        kp.undo_move(kc_cap, kst);
+        evaluator.update_on_undo_move(kp, df, in_place_acc);
+        require(in_place_acc.white == parent_acc.white && in_place_acc.black == parent_acc.black, "same-bucket king undo acc mismatch");
+        require(evaluator.evaluate(kp, in_place_acc) == orig_eval, "same-bucket king undo score mismatch");
+        std::cout << "[PASS] Same-bucket, same-h_flip king move (Kc3xd3 & Kf6-e6) incremental == full refresh (bit-exact & score-exact)\n";
+    }
+
+    // 4. King crossing d/e file boundary (h_flip toggle: 0 <-> 7) & FinnyTable vs scratch full refresh
+    {
+        require(nnue::king_bucket_changed(Color::White, Square::d1, Square::e1), "d1->e1 must trigger h_flip change");
+        require(nnue::bullet_king_bucket(Color::White, Square::d1) == nnue::bullet_king_bucket(Color::White, Square::e1), "d1 & e1 share bucket 3");
+        require(nnue::king_bucket_changed(Color::White, Square::e1, Square::f2), "e1->f2 must trigger bucket change");
+
+        Position dp;
+        require(dp.set_from_fen("r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"), "cross-file FEN failed");
+        nnue::FinnyTable ft{};
+        nnue::Accumulator acc_ft{}, acc_noft{}, child_ft{};
+        evaluator.refresh_accumulator(dp, acc_ft, &ft);
+        evaluator.refresh_accumulator(dp, acc_noft, nullptr);
+        require(acc_ft.white == acc_noft.white && acc_ft.black == acc_noft.black, "initial FinnyTable != scratch");
+
+        // White kingside castling (e1 -> g1, bucket 3 -> 1)
+        const Move castle(Square::e1, Square::h1, MoveFlag::KingCastle);
+        StateInfo cst{};
+        const Piece k_moved = dp.piece_on(Square::e1);
+        dp.make_move(castle, cst);
+        const nnue::DirtyFeatures cdf = nnue::extract_dirty_features(Color::White, k_moved, castle, cst);
+        evaluator.update_on_make_move(dp, cdf, acc_ft, child_ft, &ft);
+        evaluator.refresh_accumulator(dp, acc_noft, nullptr);
+        require(child_ft.white == acc_noft.white && child_ft.black == acc_noft.black, "castling FinnyTable != scratch");
+        require(evaluator.evaluate(dp, child_ft) == evaluator.evaluate(dp, acc_noft), "castling score mismatch");
+
+        // Direct d/e file crossing: Kd1 -> Ke1 -> Kd1 with FinnyTable reuse
+        Position ep;
+        require(ep.set_from_fen("4k3/pp3ppp/2n5/3p4/3P4/2N5/PP3PPP/3K4 w - - 0 1"), "d1->e1 FEN failed");
+        nnue::Accumulator a0{}, a1{}, a2{}, ref1{}, ref2{};
+        evaluator.refresh_accumulator(ep, a0, &ft);
+        StateInfo s1{}, s2{};
+        const Move k_de(Square::d1, Square::e1, MoveFlag::Quiet);
+        ep.make_move(k_de, s1);
+        evaluator.update_on_make_move(ep, nnue::extract_dirty_features(Color::White, Piece::WhiteKing, k_de, s1), a0, a1, &ft);
+        evaluator.refresh_accumulator(ep, ref1, nullptr);
+        require(a1.white == ref1.white && a1.black == ref1.black, "d1->e1 FinnyTable != scratch");
+        require(evaluator.evaluate(ep, a1) == evaluator.evaluate(ep, ref1), "d1->e1 score mismatch");
+
+        // Black dummy move then White Ke1 -> Kd1 back across d/e file
+        const Move bk(Square::e8, Square::d8, MoveFlag::Quiet);
+        ep.make_move(bk, s2);
+        evaluator.update_on_make_move(ep, nnue::extract_dirty_features(Color::Black, Piece::BlackKing, bk, s2), a1, a2, &ft);
+        evaluator.refresh_accumulator(ep, ref2, nullptr);
+        require(a2.white == ref2.white && a2.black == ref2.black, "e8->d8 FinnyTable != scratch");
+        require(evaluator.evaluate(ep, a2) == evaluator.evaluate(ep, ref2), "e8->d8 score mismatch");
+        std::cout << "[PASS] King d/e file mirror crossing (d1->e1 & e8->d8) & castling FinnyTable == full refresh\n";
+    }
+
+    std::cout << "=== All Bullet 1.0 NNUE Self-Tests Passed! ===\n";
     return 0;
 }
 #endif

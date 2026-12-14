@@ -32,7 +32,7 @@ namespace valkyrie {
 
 // Full-stack self-test covering UCI protocol, Polyglot opening book, MultiPV, WDL, and Lazy SMP
 inline void run_stage5_self_test() {
-    std::cout << "=== SparkFish-261207L3 (main.cpp + uci.hpp) Full-Stack Self-Test ===\n";
+    std::cout << "=== SparkFish-261214L5 (main.cpp + uci.hpp) Full-Stack Self-Test ===\n";
 
     std::ostringstream uci_out;
     uci::UciEngine engine(uci_out);
@@ -42,7 +42,7 @@ inline void run_stage5_self_test() {
     engine.process_command("isready");
 
     const std::string handshake = uci_out.str();
-    SF_CHECK(handshake.find("id name SparkFish-261207L3") != std::string::npos);
+    SF_CHECK(handshake.find("id name SparkFish-261214L5") != std::string::npos);
     SF_CHECK(handshake.find("option name Hash type spin") != std::string::npos);
     SF_CHECK(handshake.find("option name Threads type spin") != std::string::npos);
     SF_CHECK(handshake.find("option name NumaPolicy type combo") != std::string::npos);
