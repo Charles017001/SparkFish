@@ -6,8 +6,8 @@
   <p>Supported:Android/Windows/MacOS/Linux</p>
   <div align="center">
 
-SparkFish is a powerful C++ Chess engine built from scratch, using Alpha-Beta search and K32H3 NNUE to perform accurate attck and defence.Born to be one of the most strongest engines.
-Also have 3 Style to choose:Aggressive,Normal,Solid.Change it,and Challenge all kinds of opponents.
+SparkFish is a powerful C++20 chess engine built from scratch, using Alpha-Beta search and a Bullet 1.0 NNUE (`(768x16hm) -> 1024x2 SCReLU -> 1x8`) to perform fast, accurate attack and defense.
+It also offers 3 playing styles (`Aggressive`, `Normal`, `Solid`) via UCI `Style` / `Contempt` options to challenge all kinds of opponents.
 
 <p align="center">
   <a href="https://sparkfish.ai.studio">
@@ -56,51 +56,47 @@ STC:2904  LTC:3243 VLTC:3316
 ## 1. System Requirements & Installation
 
 ### 1.1 Requirements
-- **Linux** (Ubuntu 20.04+ recommended) or **Windows** (10/11 x86_64)
-- **Compiler**: GCC / G++ (v9.0+ supporting C++17) or MSVC
-- **Dependencies**: OpenMP (for multi-threaded tuning)
-- **Compatibility Layer (Optional)**: Wine (required only if running Windows `.exe` on Linux instances)
+- **OS**: Linux (Ubuntu 20.04+ recommended), Windows (10/11 x86_64), macOS (arm64 / x86_64), or Android (arm64-v8a)
+- **Compiler**: GCC 11+, Clang 16+, or MSVC (full **C++20** support required)
+- **CPU**: x86_64 with AVX2 / BMI2 (or SSE4.1 fallback) or ARM64 NEON
 
 ### 1.2 Compilation from Source
 
-#### On Linux (Native / AutoDL / VPS)
+#### On Linux / macOS (Makefile)
 ```bash
-# Put NNUE file in the root directory. 
+# Put LiteFishnet-121426.bin in the root directory (or pass EVALFILE=...)
 make native
 
-# 
+# Portable / CI targets
 make avx2-bmi2 STATIC=1   # sparkfish-4.1-linux-avx2-bmi2
-make avx2      STATIC=1   # sparkfish-4.1-linux-avx2（no PEXT）
+make avx2      STATIC=1   # sparkfish-4.1-linux-avx2 (no PEXT)
 make avx512    STATIC=1   # sparkfish-4.1-linux-avx512
 make sse41     STATIC=1   # sparkfish-4.1-linux-sse41
 
-#
-make EXE=SparkFish EVALFILE=/path/to/SparkfishV4.nnue
+# Explicit embedded NNUE path (OpenBench standard)
+make EXE=SparkFish EVALFILE=/path/to/LiteFishnet-121426.bin
 
-#  Clang(CC=clang)
+# Build with Clang
 make native CXX=clang++ CC=clang
 ```
 
-#### On Windows:PGO,use MSVC
+#### On Windows: PGO with MSVC
 ```bash
-# 1. Compile SYZYGY part
-cl /nologo /I syzygy /std:c11 /experimental:c11atomics /O2 /Oi /GL /arch:AVX2 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /c syzygy\tbprobe.c
+# 1. Compile Syzygy C module
+cl /nologo /I src\syzygy /std:c11 /experimental:c11atomics /O2 /Oi /GL /arch:AVX2 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /c src\syzygy\tbprobe.c
 
-# 2. Compile PGO -gen version
-cl /nologo /I syzygy /std:c++20 /O2 /Oi /GL /arch:AVX2 /DNDEBUG /EHsc /Fe:SparkFish_AVX2_Gen.exe main.cpp tbprobe.obj nnue_embed.res /link /LTCG /GENPROFILE /STACK:8388608
+# 2. Compile PGO-instrumented build
+cl /nologo /I src /I src\syzygy /std:c++20 /O2 /Oi /GL /arch:AVX2 /DNDEBUG /EHsc /Fe:SparkFish_AVX2_Gen.exe src\main.cpp tbprobe.obj nnue_embed.res /link /LTCG /GENPROFILE /STACK:8388608
 
-# 3. Run bench and prepare for final compile
-SparkFish_AVX2_Gen.exe bench
-
+# 3. Collect PGO profile data
 (echo uci & echo isready & echo position startpos & echo go depth 14 & echo position fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1 & echo go depth 13 & echo position fen 8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1 & echo go depth 16 & echo quit) | SparkFish_AVX2_Gen.exe
 
-#4. Compile final version using pgo files
-cl /nologo /I syzygy /std:c++20 /O2 /Oi /GL /arch:AVX2 /DNDEBUG /EHsc /Fe:SparkFish_AVX2.exe main.cpp tbprobe.obj nnue_embed.res /link /LTCG /USEPROFILE /PGD:SparkFish_AVX2_Gen.pgd /STACK:8388608
-
+# 4. Compile final PGO-optimized binary
+cl /nologo /I src /I src\syzygy /std:c++20 /O2 /Oi /GL /arch:AVX2 /DNDEBUG /EHsc /Fe:SparkFish_AVX2.exe src\main.cpp tbprobe.obj nnue_embed.res /link /LTCG /USEPROFILE /PGD:SparkFish_AVX2_Gen.pgd /STACK:8388608
 ```
 ## 2. Basic UCI Usage
 
-SparkChess conforms to the standard UCI protocol. Launch the executable from a terminal or connect it to any chess GUI (Arena, Cutechess, Bankia, Fritz).
+SparkFish conforms to the standard UCI protocol. Launch the executable from a terminal or connect it to any chess GUI (Arena, Cute Chess, BanksiaGUI, Fritz, DroidFish).
 
 ### 2.1 Interactive Terminal Mode
 Start the engine directly:
@@ -122,28 +118,71 @@ quit                      # Terminate the engine
 
 ---
 
-## 3. Validation & Elo Testing (SPRT)
+## 3. New Features (4.1-dev)
 
-Validate that the updated weights produce a measurable Elo increase using Sequential Probability Ratio Testing (SPRT):
+### 3.1 Syzygy Endgame Tablebases
+SparkFish integrates Fathom (`src/syzygy/`) for lock-free **Syzygy WDL + DTZ** endgame tablebase probing (up to 7-man) both at the root and inside search:
+- `SyzygyPath`: Directory (or separator-delimited directories) containing `.rtbw` / `.rtbz` files.
+- `SyzygyProbeDepth`: Minimum remaining search depth to probe WDL tables (default `1`, range `1–100`).
+- `Syzygy50MoveRule`: Respect the 50-move rule for cursed wins / blessed losses (default `true`).
+- `SyzygyProbeLimit`: Maximum piece count to probe (default `7`, range `0–7`).
+
+```text
+setoption name SyzygyPath value /path/to/syzygy
+setoption name SyzygyProbeLimit value 6
+setoption name Syzygy50MoveRule value true
+isready
+```
+
+### 3.2 Built-in Multi-Threaded Self-Play Datagen (`--datagen`)
+SparkFish includes a native multi-threaded self-play data generator (`src/datagen.hpp`) that writes Stockfish-compatible delta-chain `.binpack` files directly without external tools:
+- Supports PGN opening suites (`--pgn`), Polyglot opening books (`--book`), random opening plies (`--random-plies`), Syzygy TB adjudication (`--syzygy`), and fixed-node searches (`--nodes`).
+- Run `./SparkFish --datagen --help` to see all available flags.
+
+```bash
+./SparkFish --datagen \
+  --pgn 8moves_v3.pgn \
+  --random-plies 2 \
+  --threads 6 \
+  --nodes 5000 \
+  --out sparkfish_selfplay.binpack
+```
+
+### 3.3 Chess960 (Fischer Random Chess / FRC)
+Full **Chess960** support is built across move generation, castling, legality/pin checks, and NNUE incremental updates:
+- Supports **Shredder-FEN / X-FEN** castling rights and standard UCI King-captures-Rook castling notation (including swap and stay-in-place castling).
+- Enable via standard UCI option before sending Chess960 positions:
+
+```text
+setoption name UCI_Chess960 value true
+position fen bqnb1rkr/pp3ppp/3ppn2/2p5/5P2/P2P4/NPP1P1PP/BQ1BNRKR w HFhf - 2 9
+go depth 16
+```
+
+---
+
+## 4. Validation & Elo Testing (SPRT)
+
+Validate that code or weight updates produce a measurable Elo increase using Sequential Probability Ratio Testing (SPRT):
 
 ```bash
 cutechess-cli \
-  -engine name=SparkChess_Tuned cmd=./sparkchess-tuned \
-  -engine name=SparkChess_Base  cmd=./sparkchess-base \
+  -engine name=SparkFish_New  cmd=./sparkfish-new \
+  -engine name=SparkFish_Base cmd=./sparkfish-base \
   -each proto=uci tc=10+0.1 \
   -rounds 2000 \
   -repeat \
   -openings file=openings.pgn format=pgn order=random \
   -sprt elo0=0 elo1=5 alpha=0.05 beta=0.05 \
-  -concurrency 10
+  -concurrency 8
 ```
 ---
 
-### 4. The Core of the Engine
-SparkFish 4.x is powered by the **K32H3^** NNUE architecture (`SparkFishV4`), featuring a `(67584 -> 1024)x2 -> 16 -> 32 -> 1 (x4)` topology trained on binpacks from the [`official-stockfish`](https://huggingface.co/official-stockfish) Hugging Face datasets.
-> **Note:**: NNUE network in my repo works only for the versions I write in the release notes,do not try to use them in different versions.
+### 5. The Core of the Engine
+SparkFish 4.1-dev (`SparkFish-261214L5`) is powered by a **Bullet 1.0** NNUE architecture (`LiteFishnet-121426.bin`), featuring a **`(768 × 16 horizontally mirrored king buckets) -> 1024 (SCReLU) × 2 -> 1 × 8`** topology (`25,200,656` / `25,200,704` bytes) with AVX2 vectorized inference and `[2][2][16]` FinnyTable incremental king-bucket caching.
+> **Note:** NNUE weights in this repository only work with the corresponding engine versions listed in the release notes; do not mix weights across incompatible architectures (e.g., 4.0 `K32H3` vs 4.1-dev Bullet 1.0).
 
-### 5. License
+### 6. License
 SparkFish is free, open-source software:
 - **Versions 1.0 – 4.0:** Distributed under the **GNU GPLv3** (`GPL-3.0`).
 - **Version 4.1-dev and later:** Distributed under the **GNU AGPLv3** (`AGPL-3.0`).
