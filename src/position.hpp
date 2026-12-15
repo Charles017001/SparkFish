@@ -1,7 +1,7 @@
 /**
  * @file position.hpp
  * @brief SparkFish C++20 Chess Engine - Core Types, Bitboard, 16-bit Move,
- *        67,584-Dim K32H3 NNUE Indexing, StateInfo & Make/Undo Position Core.
+ *        (768x16hm)->1024x2->1x8 Bullet NNUE Indexing, StateInfo & Make/Undo Position Core.
  * @standard C++20 (-std=c++20 / /std:c++20)
  * @license GNU Affero General Public License v3.0 (AGPL-3.0)
  */
@@ -161,7 +161,7 @@ enum class Square : uint8_t {
     return (s == Square::None) ? Square::None : static_cast<Square>(static_cast<uint8_t>(s) ^ 56U);
 }
 
-// Horizontal flip (sq ^ 7): mirrors files for K32H3 NNUE when the king is on files a-d
+// Horizontal flip (sq ^ 7): mirrors files for NNUE king-bucket horizontal symmetry
 [[nodiscard]] constexpr Square flip_horizontal(Square s) noexcept {
     return (s == Square::None) ? Square::None : static_cast<Square>(static_cast<uint8_t>(s) ^ 7U);
 }

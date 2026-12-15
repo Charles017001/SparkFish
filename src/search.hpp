@@ -1360,6 +1360,11 @@ struct SearchLimits {
     int      syzygy_probe_depth = 1;
     bool     syzygy_50_move_rule = true;
     int      syzygy_probe_limit = 7;
+    int      start_depth = 1;                 // Starting iterative-deepening depth (1 for normal search; d for MultiPV pass)
+    bool     new_search = true;               // Advance TT generation & age history (false for subsequent MultiPV passes)
+    int      initial_prev_score = kValueNone; // Optional aspiration seed from prior MultiPV depth
+    std::array<Move, 16> excluded_root_moves{}; // Root moves excluded during MultiPV k >= 2 passes
+    uint8_t  num_excluded_root_moves = 0;
 };
 
 struct SearchStats {
@@ -1391,7 +1396,7 @@ struct LmrTable {
         for (int d = 1; d < 64; ++d) {
             for (int m = 1; m < 64; ++m) {
                 reductions[static_cast<size_t>(d)][static_cast<size_t>(m)] =
-                    static_cast<int>(1024.0 * (0.72 + std::log(static_cast<double>(d)) * std::log(static_cast<double>(m)) / 1.86));
+                    static_cast<int>(1024.0 * (0.66 + std::log(static_cast<double>(d)) * std::log(static_cast<double>(m)) / 1.89));
             }
         }
     }
@@ -1629,6 +1634,12 @@ public:
     [[nodiscard]] nnue::Evaluator& evaluator() noexcept { return *evaluator_; }
     [[nodiscard]] const SearchStats& stats() const noexcept { return stats_; }
 
+    // Advance TT generation and age history once per logical search (used by root-exclusion MultiPV)
+    void begin_new_search() noexcept {
+        tt_->new_search();
+        ctx_->heuristics.age_history();
+    }
+
     // ------------------------------------------------------------------------
     // Iterative Deepening + Aspiration Windows Entry Point
     // ------------------------------------------------------------------------
@@ -1661,7 +1672,7 @@ public:
 
         stats_ = SearchStats{};
         nmp_min_ply_ = 0;
-        if (is_main_thread) {
+        if (is_main_thread && limits_.new_search) {
             tt_->new_search();
             ctx_->heuristics.age_history();
         }
@@ -1678,21 +1689,23 @@ public:
         }
 
         // Initialize the root NNUE accumulator stack
+        ctx_->acc_idx[0] = 0;
         evaluator_->refresh_accumulator(pos, ctx_->acc_stack[0], &ctx_->finny_table);
         for (auto& node : ctx_->node_stack) {
             node = PlyNodeState{};
         }
         ctx_->root_move_nodes.fill(0ULL);
 
-        int prev_score     = 0;
-        int avg_score      = kValueNone;
+        int prev_score     = (limits_.initial_prev_score != kValueNone) ? limits_.initial_prev_score : 0;
+        int avg_score      = limits_.initial_prev_score;
         Move best_root_mv  = Move::null();
         std::vector<Move> best_pv{};
         int move_stability = 0;
 
-        const int max_d = std::clamp(limits_.max_depth, 1, kMaxPly - 2);
+        const int max_d   = std::clamp(limits_.max_depth, 1, kMaxPly - 2);
+        const int start_d = std::clamp(limits_.start_depth, 1, max_d);
 
-        for (int depth = 1; depth <= max_d; ++depth) {
+        for (int depth = start_d; depth <= max_d; ++depth) {
             if (!is_main_thread && depth > 1 && ((depth + limits_.thread_id) % 3 == 0)) {
                 continue;
             }
@@ -1706,8 +1719,8 @@ public:
             int alpha = -kInfiniteScore;
             int beta = kInfiniteScore;
 
-            // Enable aspiration windows starting at depth >= 4
-            if (depth >= 4 && !is_mate_score(prev_score)) {
+            // Enable aspiration windows starting at depth >= 4 when a valid previous score is available
+            if (depth >= 4 && !is_mate_score(prev_score) && (depth > start_d || limits_.initial_prev_score != kValueNone)) {
                 const int ref_avg = (avg_score == kValueNone) ? prev_score : avg_score;
                 delta = std::clamp(25 + (ref_avg * ref_avg) / 14000, 25, 65);
                 alpha = std::max(-kInfiniteScore, prev_score - delta);
@@ -1905,6 +1918,7 @@ private:
     struct SearchContext {
         SearchHeuristics                                heuristics{};
         std::array<nnue::Accumulator, kMaxPly + 2>      acc_stack{};
+        std::array<int, kMaxPly + 2>                    acc_idx{};
         nnue::FinnyTable                                finny_table{};
         std::array<PlyNodeState, kMaxPly + 2>      node_stack{};
         std::array<std::array<Move, kMaxPly>, kMaxPly>  pv_table{};
@@ -1913,12 +1927,16 @@ private:
     };
 
     void ensure_accumulator(const Position& pos, int ply) const noexcept {
-        auto& target = ctx_->acc_stack[static_cast<size_t>(ply)];
+        const int target_slot = ctx_->acc_idx[static_cast<size_t>(ply)];
+        auto& target = ctx_->acc_stack[static_cast<size_t>(target_slot)];
         if (!target.computed_white) {
             int anc = ply;
             bool need_refresh = false;
-            while (anc > 0 && !ctx_->acc_stack[static_cast<size_t>(anc)].computed_white) {
+            while (anc > 0 && !ctx_->acc_stack[static_cast<size_t>(ctx_->acc_idx[static_cast<size_t>(anc)])].computed_white) {
                 --anc;
+                if (ctx_->acc_idx[static_cast<size_t>(anc + 1)] == ctx_->acc_idx[static_cast<size_t>(anc)]) {
+                    continue; // Null move: shares accumulator slot with parent
+                }
                 const auto& df = ctx_->node_stack[static_cast<size_t>(anc)].dirty;
                 if (df.white_king_moved) {
                     if (df.num_removed == 0 || df.num_added == 0 ||
@@ -1929,10 +1947,14 @@ private:
                     }
                 }
             }
-            if (!need_refresh && ctx_->acc_stack[static_cast<size_t>(anc)].computed_white && (ply - anc) <= 8) {
+            const int anc_slot = ctx_->acc_idx[static_cast<size_t>(anc)];
+            if (!need_refresh && ctx_->acc_stack[static_cast<size_t>(anc_slot)].computed_white && (target_slot - anc_slot) <= 8) {
                 for (int k = anc; k < ply; ++k) {
-                    const auto& src = ctx_->acc_stack[static_cast<size_t>(k)];
-                    auto& dst = ctx_->acc_stack[static_cast<size_t>(k + 1)];
+                    const int src_slot = ctx_->acc_idx[static_cast<size_t>(k)];
+                    const int dst_slot = ctx_->acc_idx[static_cast<size_t>(k + 1)];
+                    if (dst_slot == src_slot) continue; // Null move: zero-copy reuse
+                    const auto& src = ctx_->acc_stack[static_cast<size_t>(src_slot)];
+                    auto& dst = ctx_->acc_stack[static_cast<size_t>(dst_slot)];
                     const auto& df = ctx_->node_stack[static_cast<size_t>(k)].dirty;
                     dst.white_king_sq  = df.white_king_moved ? df.added[0].sq : src.white_king_sq;
                     dst.white_bucket   = src.white_bucket;
@@ -1952,8 +1974,11 @@ private:
         if (!target.computed_black) {
             int anc = ply;
             bool need_refresh = false;
-            while (anc > 0 && !ctx_->acc_stack[static_cast<size_t>(anc)].computed_black) {
+            while (anc > 0 && !ctx_->acc_stack[static_cast<size_t>(ctx_->acc_idx[static_cast<size_t>(anc)])].computed_black) {
                 --anc;
+                if (ctx_->acc_idx[static_cast<size_t>(anc + 1)] == ctx_->acc_idx[static_cast<size_t>(anc)]) {
+                    continue; // Null move: shares accumulator slot with parent
+                }
                 const auto& df = ctx_->node_stack[static_cast<size_t>(anc)].dirty;
                 if (df.black_king_moved) {
                     if (df.num_removed == 0 || df.num_added == 0 ||
@@ -1964,10 +1989,14 @@ private:
                     }
                 }
             }
-            if (!need_refresh && ctx_->acc_stack[static_cast<size_t>(anc)].computed_black && (ply - anc) <= 8) {
+            const int anc_slot = ctx_->acc_idx[static_cast<size_t>(anc)];
+            if (!need_refresh && ctx_->acc_stack[static_cast<size_t>(anc_slot)].computed_black && (target_slot - anc_slot) <= 8) {
                 for (int k = anc; k < ply; ++k) {
-                    const auto& src = ctx_->acc_stack[static_cast<size_t>(k)];
-                    auto& dst = ctx_->acc_stack[static_cast<size_t>(k + 1)];
+                    const int src_slot = ctx_->acc_idx[static_cast<size_t>(k)];
+                    const int dst_slot = ctx_->acc_idx[static_cast<size_t>(k + 1)];
+                    if (dst_slot == src_slot) continue; // Null move: zero-copy reuse
+                    const auto& src = ctx_->acc_stack[static_cast<size_t>(src_slot)];
+                    auto& dst = ctx_->acc_stack[static_cast<size_t>(dst_slot)];
                     const auto& df = ctx_->node_stack[static_cast<size_t>(k)].dirty;
                     dst.black_king_sq  = df.black_king_moved ? df.added[0].sq : src.black_king_sq;
                     dst.black_bucket   = src.black_bucket;
@@ -2153,7 +2182,7 @@ private:
 
         if (ply >= kMaxPly - 1) {
             ensure_accumulator(pos, ply);
-            return apply_style_bias(pos, evaluator_->evaluate(pos, ctx_->acc_stack[static_cast<size_t>(ply)]));
+            return apply_style_bias(pos, evaluator_->evaluate(pos, ctx_->acc_stack[static_cast<size_t>(ctx_->acc_idx[static_cast<size_t>(ply)])]));
         }
 
         const bool is_in_check = (known_in_check >= 0) ? (known_in_check != 0) : in_check(pos);
@@ -2188,7 +2217,7 @@ private:
             }
             else {
                 ensure_accumulator(pos, ply);
-                raw_stand_pat = evaluator_->evaluate(pos, ctx_->acc_stack[static_cast<size_t>(ply)]);
+                raw_stand_pat = evaluator_->evaluate(pos, ctx_->acc_stack[static_cast<size_t>(ctx_->acc_idx[static_cast<size_t>(ply)])]);
             }
             const int q_corr = ctx_->heuristics.get_correction(
                 pos.side_to_move(),
@@ -2295,7 +2324,9 @@ private:
             StateInfo st{};
             pos.make_move(m, st);
 
-            auto& child_acc = ctx_->acc_stack[static_cast<size_t>(ply + 1)];
+            const int next_slot = ctx_->acc_idx[static_cast<size_t>(ply)] + 1;
+            ctx_->acc_idx[static_cast<size_t>(ply + 1)] = next_slot;
+            auto& child_acc = ctx_->acc_stack[static_cast<size_t>(next_slot)];
             child_acc.computed_white = false;
             child_acc.computed_black = false;
             ctx_->node_stack[static_cast<size_t>(ply)].dirty = nnue::extract_dirty_features(us, moved, m, st);
@@ -2380,7 +2411,7 @@ private:
 
         if (ply >= kMaxPly - 1) {
             ensure_accumulator(pos, ply);
-            return apply_style_bias(pos, evaluator_->evaluate(pos, ctx_->acc_stack[ply_idx]));
+            return apply_style_bias(pos, evaluator_->evaluate(pos, ctx_->acc_stack[static_cast<size_t>(ctx_->acc_idx[ply_idx])]));
         }
 
         // Clear child-ply killers to avoid stale killers from sibling branches
@@ -2484,7 +2515,7 @@ private:
             }
             else {
                 ensure_accumulator(pos, ply);
-                raw_eval = evaluator_->evaluate(pos, ctx_->acc_stack[ply_idx]);
+                raw_eval = evaluator_->evaluate(pos, ctx_->acc_stack[static_cast<size_t>(ctx_->acc_idx[ply_idx])]);
             }
             // Multi-source correction history: adjust static_eval using pawn and white/black non-pawn keys without modifying raw_eval
             const int corr = ctx_->heuristics.get_correction(
@@ -2567,7 +2598,7 @@ private:
             }
 
             // (A) Reverse Futility Pruning (RFP)
-            const int rfp_margin = (improving ? 69 : 125) * depth;
+            const int rfp_margin = (improving ? 73 : 123) * depth;
             if (depth <= 8 &&
                 eval != kValueNone &&
                 eval - rfp_margin >= beta &&
@@ -2600,7 +2631,7 @@ private:
                 std::abs(beta) < kMateThreshold &&
                 has_non_pawn_material(pos, pos.side_to_move()))
             {
-                const int r = 3 + depth / 6 + std::min(3, (eval - beta) / 200);
+                const int r = 3 + depth / 6 + std::min(3, (eval - beta) / 160);
                 const int null_depth = depth - r;
 
                 StateInfo null_st{};
@@ -2608,9 +2639,8 @@ private:
                 if (null_guard.active()) {
                     // Prefetch the TT cluster for the post-null-move position
                     tt_->prefetch(pos.zobrist_key());
-                    // Lazy NNUE: mark child accumulator uncomputed and record empty DirtyFeatures without copying the accumulator
-                    ctx_->acc_stack[ply_idx + 1].computed_white = false;
-                    ctx_->acc_stack[ply_idx + 1].computed_black = false;
+                    // Zero-copy null move: reuse parent accumulator slot directly without copying 4 KB
+                    ctx_->acc_idx[ply_idx + 1] = ctx_->acc_idx[ply_idx];
                     ctx_->node_stack[ply_idx].dirty = nnue::DirtyFeatures{};
 
                     ctx_->node_stack[ply_idx].current_move = Move::null();
@@ -2643,7 +2673,7 @@ private:
             }
 
             // (C) ProbCut: after RFP and NMP, test high-SEE captures/promotions via qsearch pre-check and reduced-depth PVS verification
-            const int prob_beta = beta + 218 - 60 * (improving ? 1 : 0);
+            const int prob_beta = beta + 221 - 60 * (improving ? 1 : 0);
             if (depth >= 5 &&
                 std::abs(beta) < kMateThreshold &&
                 prob_beta < kMateThreshold &&
@@ -2679,7 +2709,9 @@ private:
                     pos.make_move(pm, prob_st);
 
                     // Lazy NNUE bookkeeping and node_stack sync (prevents unnecessary full refreshes and ContHist/prev_was_null contamination)
-                    auto& child_acc = ctx_->acc_stack[ply_idx + 1];
+                    const int prob_next_slot = ctx_->acc_idx[ply_idx] + 1;
+                    ctx_->acc_idx[ply_idx + 1] = prob_next_slot;
+                    auto& child_acc = ctx_->acc_stack[static_cast<size_t>(prob_next_slot)];
                     child_acc.computed_white = false;
                     child_acc.computed_black = false;
                     ctx_->node_stack[ply_idx].dirty = nnue::extract_dirty_features(prob_us, prob_moved, pm, prob_st);
@@ -2769,6 +2801,16 @@ private:
             const Move m = picker.next_move(&stage);
             if (m.is_none()) break;
             if (m == excluded_move) continue;
+            if (is_root && limits_.num_excluded_root_moves > 0) {
+                bool skip_root = false;
+                for (uint8_t ei = 0; ei < limits_.num_excluded_root_moves; ++ei) {
+                    if (m == limits_.excluded_root_moves[ei]) {
+                        skip_root = true;
+                        break;
+                    }
+                }
+                if (skip_root) continue;
+            }
 
             const bool is_quiet = (!m.is_capture() && !m.is_promotion());
             ++move_count;
@@ -2813,7 +2855,7 @@ private:
 
                         // (C1) Futility Pruning (FP): prune quiet moves at lmr_depth <= 8 when eval + fp_margin <= alpha
                         if (lmr_depth <= 8) {
-                            const int fp_margin = (improving ? 217 : 214) + (improving ? 260 : 141) * lmr_depth;
+                            const int fp_margin = (improving ? 217 : 214) + (improving ? 277 : 142) * lmr_depth;
                             if (eval != kValueNone && eval + fp_margin <= alpha) {
                                 if (stage == PickerStage::QuietMoves) {
                                     picker.skip_quiets();
@@ -2980,7 +3022,9 @@ private:
             StateInfo st{};
             pos.make_move(m, st);
 
-            auto& child_acc = ctx_->acc_stack[ply_idx + 1];
+            const int next_slot = ctx_->acc_idx[ply_idx] + 1;
+            ctx_->acc_idx[ply_idx + 1] = next_slot;
+            auto& child_acc = ctx_->acc_stack[static_cast<size_t>(next_slot)];
             child_acc.computed_white = false;
             child_acc.computed_black = false;
             ctx_->node_stack[ply_idx].dirty = nnue::extract_dirty_features(us, moved, m, st);
@@ -3226,14 +3270,14 @@ private:
 
         // 6. Checkmate and stalemate detection
         if (legal_moves == 0) {
-            if (!excluded_move.is_none()) {
+            if (!excluded_move.is_none() || (is_root && limits_.num_excluded_root_moves > 0)) {
                 return alpha;
             }
             return is_in_check ? (-kMateScore + ply) : draw_score(pos, ply);
         }
 
-        // 7. Store result in TT (skip during singular-extension excluded searches)
-        if (excluded_move.is_none()) {
+        // 7. Store result in TT (skip during singular-extension and MultiPV root-excluded searches)
+        if (excluded_move.is_none() && !(is_root && limits_.num_excluded_root_moves > 0)) {
             const TTBound bound = (best_score >= beta)
                 ? TTBound::LowerBound
                 : (best_score > orig_alpha ? TTBound::Exact : TTBound::UpperBound);

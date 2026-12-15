@@ -1117,6 +1117,57 @@ inline std::string get_executable_directory() {
     return "./";
 }
 
+// Map UCI_Elo [1350..3200] to (base_depth, jitter_radius) for human-like fluctuation search after move 10
+[[nodiscard]] inline std::pair<int, int> compute_limit_depth_params(int uci_elo) noexcept {
+    const int e = std::clamp(uci_elo, 1350, 3200);
+    auto lerp_round = [](int x, int x0, int x1, int y0, int y1) noexcept -> int {
+        const int num = (x - x0) * (y1 - y0);
+        const int den = x1 - x0;
+        return y0 + (num >= 0 ? (num + den / 2) / den : (num - den / 2) / den);
+    };
+
+    int base_d = 2;
+    if (e <= 1400)      base_d = lerp_round(e, 1350, 1400,  2,  3);
+    else if (e <= 1800) base_d = lerp_round(e, 1400, 1800,  3,  6);
+    else if (e <= 2200) base_d = lerp_round(e, 1800, 2200,  6,  9);
+    else if (e <= 2600) base_d = lerp_round(e, 2200, 2600,  9, 13);
+    else if (e <= 3000) base_d = lerp_round(e, 2600, 3000, 13, 16);
+    else                base_d = lerp_round(e, 3000, 3200, 16, 18);
+
+    int jitter_d = 1;
+    if (e <= 1400)      jitter_d = 1;
+    else if (e <= 1800) jitter_d = lerp_round(e, 1400, 1800, 1, 2);
+    else if (e <  2200) jitter_d = lerp_round(e, 1800, 2200, 2, 4);
+    else                jitter_d = 4;
+
+    return { base_d, jitter_d };
+}
+
+// Safety guard for BlunderRate PV2 selection: blocks self-mate/TB-loss, missing mate-in-1, or > 400 cp relative drop
+[[nodiscard]] inline bool is_pv2_safe_for_blunder(
+    const MultiPvLine& pv1,
+    const MultiPvLine& pv2,
+    int wdl_material) noexcept
+{
+    const int s1 = pv1.score;
+    const int s2 = pv2.score;
+
+    // Never walk into forced mate or tablebase loss
+    if (s2 <= -search::kTbWinThreshold) return false;
+    // Never miss an immediate mate in 1
+    if (s1 >= search::kMateScore - 2) return false;
+
+    // If PV1 is a forced mate / TB win, only allow PV2 if it is also winning by forced mate/TB or >= +600 cp
+    if (s1 >= search::kTbWinThreshold) {
+        if (s2 >= search::kTbWinThreshold) return true;
+        return normalize_score_to_cp(s2, wdl_material) >= 600;
+    }
+
+    const int cp1 = normalize_score_to_cp(s1, wdl_material);
+    const int cp2 = normalize_score_to_cp(s2, wdl_material);
+    return (cp1 - cp2) <= 400;
+}
+
 struct EngineOptions {
     size_t      hash_mb = 64;
     size_t      threads = 1;
@@ -1133,7 +1184,9 @@ struct EngineOptions {
     std::string style = "Normal"; // Playing style preset: Normal / Aggressive / Solid
     int         contempt = 0;        // Draw contempt in cp: 0 by default, 35 for Aggressive, -25 for Solid
     int         anti_trade = 100;    // Anti-trade scaling factor (0..200%, default 100%; unbiased when Contempt=0)
-    int         uci_elo = 2721;      // Nominal UCI_Elo rating reported to GUIs
+    bool        uci_limit_strength = false; // Master switch for human-like strength limiting
+    int         uci_elo = 2721;      // Target Elo [1350..3200] controlling base depth and depth jitter radius
+    int         blunder_rate = 0;    // Probability [0..100]% of playing safe PV2 after move 10 when UCI_LimitStrength=true
     std::string syzygy_path = "<empty>";
     int         syzygy_probe_depth = 1;
     bool        syzygy_50_move_rule = true;
@@ -1147,6 +1200,13 @@ public:
           shared_evaluator_(std::make_shared<nnue::Evaluator>()),
           main_searcher_(options_.hash_mb, shared_evaluator_)
     {
+        {
+            std::random_device rd;
+            const uint64_t t_seed = static_cast<uint64_t>(
+                std::chrono::high_resolution_clock::now().time_since_epoch().count());
+            const uint64_t r_seed = (static_cast<uint64_t>(rd()) << 32U) ^ static_cast<uint64_t>(rd());
+            limit_rng_.seed(r_seed ^ t_seed ^ 0x9E3779B97F4A7C15ULL);
+        }
         (void)root_pos_.set_from_fen(Position::kStartFEN);
 
         // Prefer loading the embedded network; fall back to probing external paths if not linked in
@@ -1282,6 +1342,15 @@ private:
     search::Searcher                  main_searcher_;
     std::vector<std::unique_ptr<search::Searcher>> helper_searchers_{};
     polyglot::OpeningBook             book_{};
+    std::mutex                        limit_rng_mtx_{};
+    std::mt19937_64                   limit_rng_{};
+
+    [[nodiscard]] int sample_limit_int(int lo, int hi) noexcept {
+        if (hi <= lo) return lo;
+        std::lock_guard<std::mutex> lk(limit_rng_mtx_);
+        std::uniform_int_distribution<int> dist(lo, hi);
+        return dist(limit_rng_);
+    }
 
     struct MainSearchJob {
         Position       pos{};
@@ -1454,7 +1523,9 @@ private:
         std::lock_guard<std::mutex> lock(io_mutex_);
         out_ << "id name SparkFish-261214L5\n"
             << "id author SparkFish Team\n"
+            << "option name UCI_LimitStrength type check default " << (options_.uci_limit_strength ? "true" : "false") << "\n"
             << "option name UCI_Elo type spin default " << options_.uci_elo << " min 1350 max 3200\n"
+            << "option name BlunderRate type spin default " << options_.blunder_rate << " min 0 max 100\n"
             << "option name Hash type spin default " << options_.hash_mb << " min 1 max 262144\n"
             << "option name Threads type spin default " << options_.threads << " min 1 max 512\n"
             << "option name NumaPolicy type combo default " << numa_policy_to_string(options_.numa_policy)
@@ -1521,9 +1592,16 @@ private:
         const std::string lname = to_lower_ascii(name);
         const std::string lval  = to_lower_ascii(value);
 
-        if (lname == "uci_elo" || lname == "elo") {
-            const int elo = std::clamp(std::stoi(value.empty() ? "2650" : value), 1350, 3200);
+        if (lname == "uci_limitstrength") {
+            options_.uci_limit_strength = parse_bool_option(value);
+        }
+        else if (lname == "uci_elo" || lname == "elo") {
+            const int elo = std::clamp(std::stoi(value.empty() ? "2721" : value), 1350, 3200);
             options_.uci_elo = elo;
+        }
+        else if (lname == "blunderrate" || lname == "blunder rate" || lname == "blunder_rate") {
+            const int br = std::clamp(std::stoi(value.empty() ? "0" : value), 0, 100);
+            options_.blunder_rate = br;
         }
         else if (lname == "hash") {
             const int mb = std::clamp(std::stoi(value.empty() ? "64" : value), 1, 262144);
@@ -1882,9 +1960,18 @@ private:
         apply_thread_numa_policy(0, options_.threads, options_.numa_policy);
 
         const auto t_start = std::chrono::steady_clock::now();
-        const int max_depth = (go.depth > 0)
+        // Strength limiting activates only when UCI_LimitStrength=true, not in infinite analysis, and after fullmove 10
+        const bool limit_active = options_.uci_limit_strength && !go.infinite && (pos.fullmove_number() > 10);
+        int max_depth = (go.depth > 0)
             ? std::clamp(go.depth, 1, search::kMaxPly - 2)
             : 64;
+        if (limit_active) {
+            const auto [base_d, jitter_d] = compute_limit_depth_params(options_.uci_elo);
+            const int lo_d = std::max(1, base_d - jitter_d);
+            const int hi_d = std::min(search::kMaxPly - 2, base_d + jitter_d);
+            const int sampled_d = sample_limit_int(lo_d, hi_d);
+            max_depth = (go.depth > 0) ? std::min(max_depth, sampled_d) : sampled_d;
+        }
 
         MoveList legal_root_moves;
         generate_legal_moves(pos, legal_root_moves);
@@ -1924,8 +2011,8 @@ private:
             return;
         }
 
-        // 0. Fast Polyglot opening book probe (standard chess only; skipped in Chess960)
-        if (!go.infinite && !is_960 && options_.own_book && book_.is_loaded()) {
+        // 0. Fast Polyglot opening book probe (standard chess only; skipped in Chess960 and post-opening strength-limited play)
+        if (!limit_active && !go.infinite && !is_960 && options_.own_book && book_.is_loaded()) {
             const Move book_move = book_.probe(pos, options_.book_best_move);
             if (!book_move.is_none()) {
                 wait_if_pondering();
@@ -1953,13 +2040,16 @@ private:
             return;
         }
 
-        const size_t multi_pv_count = std::min<size_t>(options_.multi_pv, legal_root_moves.size());
+        const size_t display_multi_pv = std::min<size_t>(options_.multi_pv, legal_root_moves.size());
+        const bool need_blunder_pv2 = limit_active && (options_.blunder_rate > 0) && (legal_root_moves.size() >= 2);
+        const size_t search_multi_pv = need_blunder_pv2 ? std::max<size_t>(display_multi_pv, 2) : display_multi_pv;
+        const int eff_syzygy_limit = limit_active ? 0 : options_.syzygy_probe_limit;
         const int piece_count = pos.occupancy().popcount();
         const int wdl_material = wdl_material_count(pos);
 
-        // Syzygy root DTZ fast-path (probed before waking helper threads; supports go ponder -> ponderhit)
-        const int tb_root_limit = std::min<int>(options_.syzygy_probe_limit, static_cast<int>(TB_LARGEST));
-        if (multi_pv_count == 1 && !go.infinite && tb_root_limit > 0 &&
+        // Syzygy root DTZ fast-path (probed before waking helper threads; skipped during post-opening strength limiting)
+        const int tb_root_limit = std::min<int>(eff_syzygy_limit, static_cast<int>(TB_LARGEST));
+        if (search_multi_pv == 1 && !limit_active && !go.infinite && tb_root_limit > 0 &&
             pos.castling_rights() == CastlingRights::None && piece_count <= tb_root_limit)
         {
             unsigned results[TB_MAX_MOVES]{};
@@ -2031,9 +2121,9 @@ private:
             }
         }
 
-        // 1. Wake persistent Lazy SMP helper threads (Threads 1 .. N-1) only when entering full search
+        // 1. Wake persistent Lazy SMP helper threads (Threads 1 .. N-1) only when entering full-strength search
         std::atomic<uint64_t> helper_total_nodes{ 0 };
-        const bool dispatch_helpers = (options_.threads > 1 && helper_pool_.size() == options_.threads - 1);
+        const bool dispatch_helpers = !limit_active && (options_.threads > 1 && helper_pool_.size() == options_.threads - 1);
 
         if (dispatch_helpers) {
             for (size_t idx = 0; idx < helper_pool_.size(); ++idx) {
@@ -2056,7 +2146,7 @@ private:
         Move ponder_move = Move::null();
 
         // 2. Single-PV search: invoke the main searcher directly and emit info lines per completed depth
-        if (multi_pv_count == 1) {
+        if (search_multi_pv == 1) {
             search::SearchLimits limits{};
             limits.max_depth    = max_depth;
             limits.max_nodes    = go.nodes;
@@ -2066,7 +2156,7 @@ private:
             limits.anti_trade = options_.anti_trade;
             limits.syzygy_probe_depth = options_.syzygy_probe_depth;
             limits.syzygy_50_move_rule = options_.syzygy_50_move_rule;
-            limits.syzygy_probe_limit = options_.syzygy_probe_limit;
+            limits.syzygy_probe_limit = eff_syzygy_limit;
 
             auto on_depth = [&](const search::SearchStats& stats) {
                 const auto now = std::chrono::steady_clock::now();
@@ -2104,54 +2194,70 @@ private:
                 ponder_move = (stats.pv_line.size() >= 2) ? stats.pv_line[1] : Move::null();
             }
         } else {
-            // 3. MultiPV (2..16) per-root-move search: all root moves share one SearchControl clock and ponder/stop state
+            // 3. Root-exclusion MultiPV (2..16, or internal PV=2 for BlunderRate):
+            //    Advances TT generation and ages history ONCE per move, preserving full root PVS/LMR/TT/history reuse.
+            main_searcher_.begin_new_search();
             uint64_t cumulative_nodes = 0;
+            uint64_t cumulative_tbhits = 0;
+            std::array<int, 16> prev_pv_scores{};
+            prev_pv_scores.fill(search::kValueNone);
+            MultiPvLine completed_pv1{};
+            MultiPvLine completed_pv2{};
+            bool has_completed_top2 = false;
+
             for (int d = 1; d <= max_depth; ++d) {
                 if (search_ctrl_.uci_stop.load(std::memory_order_acquire)) break;
 
                 std::vector<MultiPvLine> candidates;
-                candidates.reserve(legal_root_moves.size());
+                candidates.reserve(search_multi_pv);
+                std::array<Move, 16> excluded{};
+                uint8_t num_excluded = 0;
                 bool aborted_depth = false;
 
-                for (size_t i = 0; i < legal_root_moves.size(); ++i) {
+                for (size_t pv_idx = 0; pv_idx < search_multi_pv; ++pv_idx) {
                     if (search_ctrl_.uci_stop.load(std::memory_order_acquire)) {
                         aborted_depth = true;
                         break;
                     }
 
-                    const Move rm = legal_root_moves[i];
-                    Position child_pos = pos;
-                    StateInfo st{};
-                    child_pos.make_move(rm, st);
-
                     search::SearchLimits sub_limits{};
-                    sub_limits.max_depth    = std::max(1, d - 1);
-                    sub_limits.hard_time_ms = alloc.hard_time_ms;
-                    sub_limits.contempt     = -options_.contempt; // Negate contempt for the opponent's turn to preserve root perspective
-                    sub_limits.anti_trade   = options_.anti_trade;
+                    sub_limits.start_depth        = d;
+                    sub_limits.max_depth          = d;
+                    sub_limits.new_search         = false;
+                    sub_limits.initial_prev_score = (pv_idx < prev_pv_scores.size()) ? prev_pv_scores[pv_idx] : search::kValueNone;
+                    sub_limits.hard_time_ms       = alloc.hard_time_ms;
+                    sub_limits.contempt           = options_.contempt;
+                    sub_limits.anti_trade         = options_.anti_trade;
                     sub_limits.syzygy_probe_depth  = options_.syzygy_probe_depth;
                     sub_limits.syzygy_50_move_rule = options_.syzygy_50_move_rule;
-                    sub_limits.syzygy_probe_limit  = options_.syzygy_probe_limit;
+                    sub_limits.syzygy_probe_limit  = eff_syzygy_limit;
+                    sub_limits.excluded_root_moves = excluded;
+                    sub_limits.num_excluded_root_moves = num_excluded;
 
-                    // Pass &search_ctrl_ so all root moves share the global hard deadline and ponderhit epoch (soft_time_ms=0; outer MultiPV loop checks soft time)
-                    const auto child_stats = main_searcher_.search_position(
-                        child_pos, sub_limits, nullptr, true, &search_ctrl_);
-                    cumulative_nodes += child_stats.nodes;
+                    const auto pv_stats = main_searcher_.search_position(
+                        pos, sub_limits, nullptr, true, &search_ctrl_);
+                    cumulative_nodes  += pv_stats.nodes;
+                    cumulative_tbhits += pv_stats.tbhits;
+
+                    if (main_searcher_.is_stopped() || pv_stats.best_move.is_none()) {
+                        aborted_depth = true;
+                        break;
+                    }
 
                     MultiPvLine line{};
                     line.depth     = d;
-                    line.seldepth  = std::max(d, child_stats.seldepth + 1);
-                    line.score     = -child_stats.best_score;
-                    line.root_move = rm;
-                    line.pv.push_back(rm);
-                    for (Move cm : child_stats.pv_line) {
-                        line.pv.push_back(cm);
+                    line.seldepth  = std::max(d, pv_stats.seldepth);
+                    line.score     = pv_stats.best_score;
+                    line.tbhits    = cumulative_tbhits;
+                    line.root_move = pv_stats.best_move;
+                    line.pv        = pv_stats.pv_line;
+                    if (line.pv.empty()) {
+                        line.pv.push_back(pv_stats.best_move);
                     }
                     candidates.push_back(std::move(line));
 
-                    if (main_searcher_.is_stopped()) {
-                        aborted_depth = true;
-                        break;
+                    if (num_excluded < excluded.size()) {
+                        excluded[num_excluded++] = pv_stats.best_move;
                     }
                 }
 
@@ -2159,6 +2265,10 @@ private:
                     std::sort(candidates.begin(), candidates.end(), [](const MultiPvLine& a, const MultiPvLine& b) {
                         return a.score > b.score;
                     });
+
+                    for (size_t k = 0; k < candidates.size() && k < prev_pv_scores.size(); ++k) {
+                        prev_pv_scores[k] = candidates[k].score;
+                    }
 
                     const auto now = std::chrono::steady_clock::now();
                     const int64_t elapsed_ms = std::max<int64_t>(
@@ -2168,7 +2278,7 @@ private:
 
                     {
                         std::lock_guard<std::mutex> lock(io_mutex_);
-                        for (size_t k = 0; k < multi_pv_count && k < candidates.size(); ++k) {
+                        for (size_t k = 0; k < display_multi_pv && k < candidates.size(); ++k) {
                             candidates[k].multipv_rank = static_cast<int>(k + 1);
                             candidates[k].nodes        = total_n;
                             candidates[k].nps          = (total_n * 1000ULL) / static_cast<uint64_t>(elapsed_ms);
@@ -2181,6 +2291,12 @@ private:
 
                     best_move   = candidates[0].root_move;
                     ponder_move = (candidates[0].pv.size() >= 2) ? candidates[0].pv[1] : Move::null();
+
+                    if (!aborted_depth && candidates.size() >= 2) {
+                        completed_pv1 = candidates[0];
+                        completed_pv2 = candidates[1];
+                        has_completed_top2 = true;
+                    }
                 }
 
                 if (aborted_depth || main_searcher_.is_stopped()) break;
@@ -2197,6 +2313,17 @@ private:
                     }
                 }
             }
+
+            // Apply BlunderRate probabilistic PV2 selection when safe (relative drop <= 400 cp and no mate blunder)
+            if (need_blunder_pv2 && has_completed_top2 &&
+                is_pv2_safe_for_blunder(completed_pv1, completed_pv2, wdl_material))
+            {
+                const int roll = sample_limit_int(1, 100);
+                if (roll <= options_.blunder_rate) {
+                    best_move   = completed_pv2.root_move;
+                    ponder_move = (completed_pv2.pv.size() >= 2) ? completed_pv2.pv[1] : Move::null();
+                }
+            }
         }
 
         // Signal and wait for all persistent Lazy SMP helper threads to finish this search (shared helpers_stop prevents missed-stop stalls)
@@ -2209,8 +2336,8 @@ private:
             }
         }
 
-        // Multi-threaded Best Thread Voting (enabled only for MultiPV == 1 with helper threads)
-        if (multi_pv_count == 1 && !helper_searchers_.empty()) {
+        // Multi-threaded Best Thread Voting (enabled only for full-strength MultiPV == 1 with helper threads)
+        if (!limit_active && search_multi_pv == 1 && !helper_searchers_.empty()) {
             std::vector<const search::SearchStats*> pool;
             pool.reserve(1 + helper_searchers_.size());
             if (!main_searcher_.stats().best_move.is_none() && main_searcher_.stats().depth > 0) {

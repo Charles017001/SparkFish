@@ -315,8 +315,11 @@ struct alignas(64) NetworkParameters {
     const Bitboard w_queens  = pos.pieces(Color::White, PieceType::Queen);
     const Bitboard b_queens  = pos.pieces(Color::Black, PieceType::Queen);
 
-    // Zero-popcount middlegame fast path: when pawns, knights, and rooks/queens are all present, none of rules (A)-(E) can trigger
-    if ((w_pawns | b_pawns).any() && (w_knights | b_knights).any() && (w_rooks | b_rooks | w_queens | b_queens).any()) {
+    // Zero-popcount middlegame fast paths: none of rules (A)-(E) can trigger when
+    // (1) both queens and rooks are present, or (2) pawns, knights, and heavy pieces are all present
+    if (((w_queens | b_queens).any() && (w_rooks | b_rooks).any()) ||
+        ((w_pawns | b_pawns).any() && (w_knights | b_knights).any() && (w_rooks | b_rooks | w_queens | b_queens).any()))
+    {
         return 64;
     }
 
