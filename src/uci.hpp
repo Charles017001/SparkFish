@@ -799,12 +799,12 @@ struct WdlProbabilities {
     return pawns + 3 * knights + 3 * bishops + 5 * rooks + 9 * queens;
 }
 
-// WDL normalization cubic polynomial model (display-only; MLE-fitted on 71,122 plies from 500 self-play games at 20+0.2 UHO)
+// WDL normalization cubic polynomial model (display-only; MLE-fitted on 71,525 plies from 500 self-play games at 10+0.1 UHO, LiteFish-net-v4)
 // m = clamp(material, 4, 78) / 58.0; scales +100 cp to approximately 50% win probability across all game phases
 [[nodiscard]] inline std::pair<double, double> wdl_win_rate_params(int material) noexcept {
     const double m = std::clamp(static_cast<double>(material), 4.0, 78.0) / 58.0;
-    constexpr double as[4] = { -251.709677,  804.682077, -847.979283, 555.650887 };
-    constexpr double bs[4] = {   36.665549,  -41.865538,   21.289696,  72.912898 };
+    constexpr double as[4] = { -38.197500,  67.707324, -25.745945, 157.684419 };
+    constexpr double bs[4] = {  19.773013, -20.760787,  12.775556,  45.776885 };
     const double a = ((as[0] * m + as[1]) * m + as[2]) * m + as[3];
     const double b = ((bs[0] * m + bs[1]) * m + bs[2]) * m + bs[3];
     return { a, b };
@@ -1247,7 +1247,7 @@ public:
         }
 
         // Print startup banner with engine identity and NNUE load status
-        out_ << "SparkFish-261214L5 by SparkFish Team\n";
+        out_ << "SparkFish 261221L7 by SparkFish Team\n";
         if (shared_evaluator_->is_network_loaded()) {
             out_ << "info string NNUE: \"" << options_.eval_file << "\" loaded and verified (" << nnue::kExpectedFileSize << " bytes)\n";
         }
@@ -1521,7 +1521,7 @@ private:
 
     void cmd_uci() {
         std::lock_guard<std::mutex> lock(io_mutex_);
-        out_ << "id name SparkFish-261214L5\n"
+        out_ << "id name SparkFish 261221L7\n"
             << "id author SparkFish Team\n"
             << "option name UCI_LimitStrength type check default " << (options_.uci_limit_strength ? "true" : "false") << "\n"
             << "option name UCI_Elo type spin default " << options_.uci_elo << " min 1350 max 3200\n"

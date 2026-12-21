@@ -1,8 +1,8 @@
 /**
  * @file nnue.hpp
  * @brief SparkFish C++20 Chess Engine - Bullet 1.0 NNUE Evaluation Network:
- *        (768 x 16 Horizontally Mirrored King Buckets) -> 1024 (SCReLU) x 2 -> 1 x 8,
- *        Raw/64B-Padded Binary Loader (25,200,656 / 25,200,704 B), Dual-Perspective
+ *        (768 x 16hm PSQ + 23,296 Slider Threats = 35,584) -> 1024 (SCReLU) x 2 -> 1 x 8,
+ *        Raw/64B-Padded Binary Loader (72,910,864 / 72,910,912 B), Dual-Perspective
  *        Incremental Accumulator & FinnyTable, and Endgame Scale Factor System.
  * @standard C++20 (-std=c++20 / /std:c++20)
  * @license GNU Affero General Public License v3.0 (AGPL-3.0)
@@ -10,8 +10,9 @@
 
 #pragma once
 
-#include "position.hpp"
+#include "movegen.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -99,27 +100,38 @@ __asm__(
 namespace valkyrie::nnue {
 
 // ============================================================================
-// 1. Network Topology Constants & Bullet 1.0 Feature Indexing (768x16hm -> 1024x2 -> 1x8)
+// 1. Network Topology Constants & Parallel PSQ + Slider Threats Feature Indexing
+//    PSQ:     768 x 16 Horizontally Mirrored King Buckets (12,288 dims)
+//    Threats: {Q, R, B} directed rays (2,912) x {Q, R, B, N} targets (4) x 2 dirs (23,296 dims)
+//    Total:   35,584 -> 1024 (SCReLU) x 2 -> 1 x 8
 // ============================================================================
 
 inline constexpr size_t  kNumInputBuckets  = 16;
-inline constexpr size_t  kFtInputDims      = kNumInputBuckets * 768; // 12,288
+inline constexpr size_t  kPsqInputDims     = kNumInputBuckets * 768; // 12,288
+inline constexpr size_t  kNumSliderRays    = 2912;                   // Q: 1456 + R: 896 + B: 560
+inline constexpr size_t  kNumThreatTargets = 4;                      // Q, R, B, N
+inline constexpr size_t  kNumThreatDirs    = 2;                      // 0: friendly->enemy, 1: enemy->friendly
+inline constexpr size_t  kThreatInputDims  = kNumSliderRays * kNumThreatTargets * kNumThreatDirs; // 23,296
+inline constexpr size_t  kFtInputDims      = kPsqInputDims + kThreatInputDims; // 35,584
 inline constexpr size_t  kFtHalfDims       = 1024;
 inline constexpr size_t  kNumOutputBuckets = 8;
 
 inline constexpr int32_t kQA        = 255;
 inline constexpr int32_t kQB        = 64;
-inline constexpr int64_t kEvalScale = 400;
+inline constexpr int64_t kEvalScale = 220;
 
-// Exact raw payload size (ft_weights + ft_biases + out_weights + out_biases)
+// Exact raw payload size (psq_ft_weights + threat_ft_weights + ft_biases + out_weights + out_biases)
 inline constexpr size_t kRawFileSize =
     (kFtInputDims * kFtHalfDims + kFtHalfDims + kNumOutputBuckets * (2 * kFtHalfDims) + kNumOutputBuckets) * sizeof(int16_t);
 // Bullet 1.0 to_quantised_buffer(..., pad=true) pads the file tail to a 64-byte boundary (+48 B)
 inline constexpr size_t kPaddedFileSize   = ((kRawFileSize + 63ULL) / 64ULL) * 64ULL;
 inline constexpr size_t kExpectedFileSize = kRawFileSize;
 
-static_assert(kRawFileSize == 25200656ULL, "Unexpected Bullet 1.0 raw network size");
-static_assert(kPaddedFileSize == 25200704ULL, "Unexpected Bullet 1.0 padded network size");
+static_assert(kPsqInputDims == 12288ULL, "Unexpected PSQ input dims");
+static_assert(kThreatInputDims == 23296ULL, "Unexpected Slider Threat input dims");
+static_assert(kFtInputDims == 35584ULL, "Unexpected total FT input dims");
+static_assert(kRawFileSize == 72910864ULL, "Unexpected Threats NNUE raw network size");
+static_assert(kPaddedFileSize == 72910912ULL, "Unexpected Threats NNUE padded network size");
 
 // 32-square half-board king bucket layout (expanded across files as [0,1,2,3,3,2,1,0])
 inline constexpr std::array<int, 32> kBucketLayout32 = {
@@ -168,8 +180,113 @@ inline constexpr std::array<int, 32> kBucketLayout32 = {
     const int pt = static_cast<int>(piece_type(p));
     const int idx = bucket * 768 + color_offset + pt * 64 + static_cast<int>(rel_sq);
 
-    assert(idx >= 0 && idx < static_cast<int>(kFtInputDims));
+    assert(idx >= 0 && idx < static_cast<int>(kPsqInputDims));
     return idx;
+}
+
+// ============================================================================
+// 1.5 Compile-Time {Q, R, B} Slider Threat Ray Compression Table (< 2 KB L1-resident)
+// ============================================================================
+
+// Canonical attacker slot: Queen=0 (1456 rays), Rook=1 (896 rays), Bishop=2 (560 rays)
+[[nodiscard]] constexpr int threat_attacker_slot(PieceType pt) noexcept {
+    switch (pt) {
+        case PieceType::Queen:  return 0;
+        case PieceType::Rook:   return 1;
+        case PieceType::Bishop: return 2;
+        default:                return -1;
+    }
+}
+
+// Canonical target slot: Queen=0, Rook=1, Bishop=2, Knight=3
+[[nodiscard]] constexpr int threat_target_slot(PieceType pt) noexcept {
+    switch (pt) {
+        case PieceType::Queen:  return 0;
+        case PieceType::Rook:   return 1;
+        case PieceType::Bishop: return 2;
+        case PieceType::Knight: return 3;
+        default:                return -1;
+    }
+}
+
+struct SliderRayTable {
+    std::array<std::array<uint64_t, 64>, 3> empty_mask{};
+    std::array<std::array<uint16_t, 64>, 3> ray_offset{};
+    uint16_t total_rays = 0;
+};
+
+[[nodiscard]] consteval SliderRayTable build_slider_ray_table() noexcept {
+    SliderRayTable tbl{};
+    uint16_t offset = 0;
+    for (int att = 0; att < 3; ++att) {
+        const bool do_orth = (att == 0 || att == 1); // Queen, Rook
+        const bool do_diag = (att == 0 || att == 2); // Queen, Bishop
+        for (uint8_t from = 0; from < 64U; ++from) {
+            const int fr = static_cast<int>(from >> 3U);
+            const int ff = static_cast<int>(from & 7U);
+            uint64_t mask = 0ULL;
+            for (uint8_t to = 0; to < 64U; ++to) {
+                if (from == to) continue;
+                const int tr = static_cast<int>(to >> 3U);
+                const int tf = static_cast<int>(to & 7U);
+                const int dr = tr - fr;
+                const int df = tf - ff;
+                const bool orth = (dr == 0 || df == 0);
+                const bool diag = (dr == df || dr == -df);
+                if ((do_orth && orth) || (do_diag && diag)) {
+                    mask |= (1ULL << to);
+                }
+            }
+            tbl.empty_mask[static_cast<size_t>(att)][from] = mask;
+            tbl.ray_offset[static_cast<size_t>(att)][from] = offset;
+            offset = static_cast<uint16_t>(offset + static_cast<uint16_t>(std::popcount(mask)));
+        }
+    }
+    tbl.total_rays = offset;
+    return tbl;
+}
+
+inline constexpr SliderRayTable kSliderRays = build_slider_ray_table();
+static_assert(kSliderRays.total_rays == kNumSliderRays, "Expected exactly 2912 directed {Q,R,B} rays");
+static_assert(kSliderRays.ray_offset[1][0] == 1456U, "Expected 1456 Queen rays");
+static_assert(kSliderRays.ray_offset[2][0] == 1456U + 896U, "Expected 896 Rook rays");
+
+// O(1) compressed ray id in [0..2911] matching canonical (att_slot, rel_from, rel_to) enumeration
+[[nodiscard]] constexpr int slider_ray_id(int att_slot, uint8_t rel_from, uint8_t rel_to) noexcept {
+    assert(att_slot >= 0 && att_slot < 3 && rel_from < 64U && rel_to < 64U);
+    const uint64_t mask = kSliderRays.empty_mask[static_cast<size_t>(att_slot)][rel_from];
+    assert((mask & (1ULL << rel_to)) != 0ULL);
+    const uint64_t below = (1ULL << rel_to) - 1ULL;
+    return static_cast<int>(kSliderRays.ray_offset[static_cast<size_t>(att_slot)][rel_from]) +
+           std::popcount(mask & below);
+}
+
+// Compute Threat feature local index in [0..23295] (global FT index = kPsqInputDims + threat_local_idx)
+[[nodiscard]] constexpr int threat_feature_index(
+    Color perspective,
+    Square ksq,
+    Color attacker_color,
+    int att_slot,
+    Square from_sq,
+    int tgt_slot,
+    Square to_sq) noexcept
+{
+    const uint8_t h_flip   = bullet_h_flip(perspective, ksq);
+    const uint8_t v_flip   = (perspective == Color::Black) ? 56U : 0U;
+    const uint8_t sq_xor   = static_cast<uint8_t>(v_flip ^ h_flip);
+    const uint8_t rel_from = static_cast<uint8_t>(sq_index(from_sq) ^ sq_xor);
+    const uint8_t rel_to   = static_cast<uint8_t>(sq_index(to_sq)   ^ sq_xor);
+    const int dir_slot     = (attacker_color == perspective) ? 0 : 1;
+    const int ray_id       = slider_ray_id(att_slot, rel_from, rel_to);
+    const int idx          = (dir_slot * static_cast<int>(kNumSliderRays) + ray_id) * static_cast<int>(kNumThreatTargets) + tgt_slot;
+    assert(idx >= 0 && idx < static_cast<int>(kThreatInputDims));
+    return idx;
+}
+
+[[nodiscard]] inline Bitboard slider_attacks_by_slot(int att_slot, Square sq, Bitboard occ) noexcept {
+    if (att_slot == 0) return attacks::queen_attacks(sq, occ);
+    if (att_slot == 1) return attacks::rook_attacks(sq, occ);
+    return attacks::bishop_attacks(sq, occ);
 }
 
 // Select output bucket [0..7] matching Bullet MaterialCount::<8>
@@ -200,21 +317,58 @@ struct alignas(64) Accumulator {
     }
 };
 
-// Records feature additions/removals for a single make_move / undo_move (at most 2 removed + 2 added, e.g. castling or en passant)
+// Perspective-independent slider threat delta packed in 32 bits (shared by White & Black perspectives)
+struct ThreatDelta {
+    uint32_t packed = 0U;
+
+    constexpr ThreatDelta() noexcept = default;
+    constexpr ThreatDelta(Color att_color, int att_slot, Square from_sq, int tgt_slot, Square to_sq) noexcept
+        : packed(static_cast<uint32_t>(att_color)
+               | (static_cast<uint32_t>(att_slot) << 1U)
+               | (static_cast<uint32_t>(sq_index(from_sq)) << 3U)
+               | (static_cast<uint32_t>(tgt_slot) << 9U)
+               | (static_cast<uint32_t>(sq_index(to_sq)) << 11U)) {}
+
+    [[nodiscard]] constexpr Color  att_color() const noexcept { return static_cast<Color>(packed & 1U); }
+    [[nodiscard]] constexpr int    att_slot()  const noexcept { return static_cast<int>((packed >> 1U) & 3U); }
+    [[nodiscard]] constexpr Square from_sq()   const noexcept { return static_cast<Square>((packed >> 3U) & 63U); }
+    [[nodiscard]] constexpr int    tgt_slot()  const noexcept { return static_cast<int>((packed >> 9U) & 3U); }
+    [[nodiscard]] constexpr Square to_sq()     const noexcept { return static_cast<Square>((packed >> 11U) & 63U); }
+};
+
+// Records PSQ + perspective-independent slider threat additions/removals for a single make_move / undo_move.
+// Storing threat deltas here immediately after make_move guarantees lazy multi-ply accumulator catch-up
+// never needs intermediate Position snapshots.
 struct DirtyFeatures {
-    static constexpr size_t kMaxChanged = 2;
+    static constexpr size_t kMaxChanged       = 2;
+    static constexpr size_t kMaxThreatChanged = 32;
 
     struct PieceSq {
         Piece  piece = Piece::None;
         Square sq    = Square::None;
     };
 
-    std::array<PieceSq, kMaxChanged> removed{};
-    std::array<PieceSq, kMaxChanged> added{};
-    size_t num_removed    = 0;
-    size_t num_added      = 0;
-    bool   white_king_moved = false;
-    bool   black_king_moved = false;
+    std::array<PieceSq, kMaxChanged>           removed;
+    std::array<PieceSq, kMaxChanged>           added;
+    std::array<ThreatDelta, kMaxThreatChanged> rem_threats;
+    std::array<ThreatDelta, kMaxThreatChanged> add_threats;
+    uint8_t num_removed      = 0;
+    uint8_t num_added        = 0;
+    uint8_t num_rem_threats  = 0;
+    uint8_t num_add_threats  = 0;
+    bool    white_king_moved = false;
+    bool    black_king_moved = false;
+    bool    threats_computed = false;
+
+    constexpr void reset_psq() noexcept {
+        num_removed      = 0;
+        num_added        = 0;
+        num_rem_threats  = 0;
+        num_add_threats  = 0;
+        white_king_moved = false;
+        black_king_moved = false;
+        threats_computed = false;
+    }
 
     constexpr void add_removed(Piece p, Square s) noexcept {
         assert(num_removed < kMaxChanged);
@@ -225,16 +379,177 @@ struct DirtyFeatures {
         assert(num_added < kMaxChanged);
         added[num_added++] = PieceSq{p, s};
     }
+
+    constexpr void add_rem_threat(Color att_color, int att_slot, Square from_sq, int tgt_slot, Square to_sq) noexcept {
+        assert(num_rem_threats < kMaxThreatChanged);
+        rem_threats[num_rem_threats++] = ThreatDelta(att_color, att_slot, from_sq, tgt_slot, to_sq);
+    }
+
+    constexpr void add_add_threat(Color att_color, int att_slot, Square from_sq, int tgt_slot, Square to_sq) noexcept {
+        assert(num_add_threats < kMaxThreatChanged);
+        add_threats[num_add_threats++] = ThreatDelta(att_color, att_slot, from_sq, tgt_slot, to_sq);
+    }
 };
 
-// Extract exact DirtyFeatures from (mover_color, moved_piece_before, m, st), covering promotions, castling, and en passant
-[[nodiscard]] constexpr DirtyFeatures extract_dirty_features(
+// Populate perspective-independent slider threat deltas into df given pos_after_move and df.removed/added
+inline void populate_threat_deltas(const Position& pos_after, DirtyFeatures& df) noexcept {
+    df.num_rem_threats  = 0;
+    df.num_add_threats  = 0;
+    df.threats_computed = true;
+
+    Bitboard removed_sq_mask(0ULL);
+    Bitboard added_sq_mask(0ULL);
+    for (uint8_t r = 0; r < df.num_removed; ++r) {
+        removed_sq_mask.set(df.removed[r].sq);
+    }
+    for (uint8_t a = 0; a < df.num_added; ++a) {
+        added_sq_mask.set(df.added[a].sq);
+    }
+    const Bitboard changed_sqs = removed_sq_mask | added_sq_mask;
+    if (changed_sqs.empty()) return;
+
+    Bitboard targets_after[2] = {
+        pos_after.pieces(Color::White, PieceType::Queen)  | pos_after.pieces(Color::White, PieceType::Rook) |
+        pos_after.pieces(Color::White, PieceType::Bishop) | pos_after.pieces(Color::White, PieceType::Knight),
+        pos_after.pieces(Color::Black, PieceType::Queen)  | pos_after.pieces(Color::Black, PieceType::Rook) |
+        pos_after.pieces(Color::Black, PieceType::Bishop) | pos_after.pieces(Color::Black, PieceType::Knight)
+    };
+    Bitboard targets_before[2] = { targets_after[0], targets_after[1] };
+    for (uint8_t a = 0; a < df.num_added; ++a) {
+        if (threat_target_slot(piece_type(df.added[a].piece)) >= 0) {
+            targets_before[static_cast<size_t>(piece_color(df.added[a].piece))].clear(df.added[a].sq);
+        }
+    }
+    for (uint8_t r = 0; r < df.num_removed; ++r) {
+        if (threat_target_slot(piece_type(df.removed[r].piece)) >= 0) {
+            targets_before[static_cast<size_t>(piece_color(df.removed[r].piece))].set(df.removed[r].sq);
+        }
+    }
+
+    // Fast exit in pawn/king endgames with no non-pawn/non-king targets
+    if ((targets_before[0] | targets_before[1] | targets_after[0] | targets_after[1]).empty()) return;
+
+    const Bitboard occ_after  = pos_after.occupancy();
+    const Bitboard occ_before = (occ_after & ~added_sq_mask) | removed_sq_mask;
+
+    auto piece_before = [&](Square sq) noexcept -> Piece {
+        for (uint8_t r = 0; r < df.num_removed; ++r) {
+            if (df.removed[r].sq == sq) return df.removed[r].piece;
+        }
+        return pos_after.piece_on(sq);
+    };
+
+    // 1. Removed sliders: remove their old attacks under occ_before
+    for (uint8_t r = 0; r < df.num_removed; ++r) {
+        const Piece p = df.removed[r].piece;
+        const int att_slot = threat_attacker_slot(piece_type(p));
+        if (att_slot < 0) continue;
+        const Color att_c = piece_color(p);
+        const Bitboard opp_tgts = targets_before[static_cast<size_t>(~att_c)];
+        const Square from_sq = df.removed[r].sq;
+        if ((kSliderRays.empty_mask[att_slot][sq_index(from_sq)] & opp_tgts.raw()) == 0ULL) continue;
+        Bitboard hits = slider_attacks_by_slot(att_slot, from_sq, occ_before) & opp_tgts;
+        while (hits.any()) {
+            const Square to_sq = hits.pop_lsb();
+            const int tgt_slot = threat_target_slot(piece_type(piece_before(to_sq)));
+            assert(tgt_slot >= 0);
+            df.add_rem_threat(att_c, att_slot, from_sq, tgt_slot, to_sq);
+        }
+    }
+
+    // 2. Added sliders: add their new attacks under occ_after
+    for (uint8_t a = 0; a < df.num_added; ++a) {
+        const Piece p = df.added[a].piece;
+        const int att_slot = threat_attacker_slot(piece_type(p));
+        if (att_slot < 0) continue;
+        const Color att_c = piece_color(p);
+        const Bitboard opp_tgts = targets_after[static_cast<size_t>(~att_c)];
+        const Square from_sq = df.added[a].sq;
+        if ((kSliderRays.empty_mask[att_slot][sq_index(from_sq)] & opp_tgts.raw()) == 0ULL) continue;
+        Bitboard hits = slider_attacks_by_slot(att_slot, from_sq, occ_after) & opp_tgts;
+        while (hits.any()) {
+            const Square to_sq = hits.pop_lsb();
+            const int tgt_slot = threat_target_slot(piece_type(pos_after.piece_on(to_sq)));
+            assert(tgt_slot >= 0);
+            df.add_add_threat(att_c, att_slot, from_sq, tgt_slot, to_sq);
+        }
+    }
+
+    // 3. Surviving sliders whose rays intersect any changed square (blocking, discovered attacks, or in-place target replacement)
+    const Bitboard surviving_orth =
+        (pos_after.pieces(Color::White, PieceType::Rook)  | pos_after.pieces(Color::White, PieceType::Queen) |
+         pos_after.pieces(Color::Black, PieceType::Rook)  | pos_after.pieces(Color::Black, PieceType::Queen)) & ~changed_sqs;
+    const Bitboard surviving_diag =
+        (pos_after.pieces(Color::White, PieceType::Bishop) | pos_after.pieces(Color::White, PieceType::Queen) |
+         pos_after.pieces(Color::Black, PieceType::Bishop) | pos_after.pieces(Color::Black, PieceType::Queen)) & ~changed_sqs;
+
+    if ((surviving_orth | surviving_diag).any()) {
+        Bitboard affected_sliders(0ULL);
+        Bitboard c_iter = changed_sqs;
+        while (c_iter.any()) {
+            const Square c_sq = c_iter.pop_lsb();
+            const uint8_t ci = sq_index(c_sq);
+            if ((kSliderRays.empty_mask[1][ci] & surviving_orth.raw()) != 0ULL) {
+                affected_sliders |= (attacks::rook_attacks(c_sq, occ_before) | attacks::rook_attacks(c_sq, occ_after)) & surviving_orth;
+            }
+            if ((kSliderRays.empty_mask[2][ci] & surviving_diag.raw()) != 0ULL) {
+                affected_sliders |= (attacks::bishop_attacks(c_sq, occ_before) | attacks::bishop_attacks(c_sq, occ_after)) & surviving_diag;
+            }
+        }
+
+        while (affected_sliders.any()) {
+            const Square s_sq = affected_sliders.pop_lsb();
+            const Piece sp = pos_after.piece_on(s_sq);
+            const Color att_c = piece_color(sp);
+            const int att_slot = threat_attacker_slot(piece_type(sp));
+            assert(att_slot >= 0);
+
+            const Bitboard opp_before = targets_before[static_cast<size_t>(~att_c)];
+            const Bitboard opp_after  = targets_after[static_cast<size_t>(~att_c)];
+            if ((kSliderRays.empty_mask[att_slot][sq_index(s_sq)] & (opp_before | opp_after).raw()) == 0ULL) continue;
+
+            const Bitboard att_before = slider_attacks_by_slot(att_slot, s_sq, occ_before) & opp_before;
+            const Bitboard att_after  = slider_attacks_by_slot(att_slot, s_sq, occ_after)  & opp_after;
+            const Bitboard unchanged  = (att_before & att_after) & ~changed_sqs;
+
+            Bitboard rem_hits = att_before & ~unchanged;
+            Bitboard add_hits = att_after  & ~unchanged;
+
+            // Cancel identical target type on the same changed square (e.g., same-type recapture)
+            Bitboard overlap = rem_hits & add_hits;
+            while (overlap.any()) {
+                const Square o_sq = overlap.pop_lsb();
+                if (threat_target_slot(piece_type(piece_before(o_sq))) == threat_target_slot(piece_type(pos_after.piece_on(o_sq)))) {
+                    rem_hits.clear(o_sq);
+                    add_hits.clear(o_sq);
+                }
+            }
+
+            while (rem_hits.any()) {
+                const Square to_sq = rem_hits.pop_lsb();
+                const int tgt_slot = threat_target_slot(piece_type(piece_before(to_sq)));
+                assert(tgt_slot >= 0);
+                df.add_rem_threat(att_c, att_slot, s_sq, tgt_slot, to_sq);
+            }
+            while (add_hits.any()) {
+                const Square to_sq = add_hits.pop_lsb();
+                const int tgt_slot = threat_target_slot(piece_type(pos_after.piece_on(to_sq)));
+                assert(tgt_slot >= 0);
+                df.add_add_threat(att_c, att_slot, s_sq, tgt_slot, to_sq);
+            }
+        }
+    }
+}
+
+// In-place PSQ DirtyFeatures extractor (zero-init/zero-copy: avoids clearing rem_threats/add_threats arrays)
+constexpr void extract_psq_dirty_into(
+    DirtyFeatures& df,
     Color mover_color,
     Piece moved_piece_before,
     Move m,
     const StateInfo& st) noexcept
 {
-    DirtyFeatures df{};
+    df.reset_psq();
     const Square   from = m.from_sq();
     const Square   to   = m.to_sq();
     const MoveFlag fl   = m.flags();
@@ -259,7 +574,7 @@ struct DirtyFeatures {
         df.add_removed(rook, r_from);
         df.add_added(moved_piece_before, k_to);
         df.add_added(rook, r_to);
-        return df;
+        return;
     }
 
     // 1. Remove moved piece from origin square
@@ -280,8 +595,88 @@ struct DirtyFeatures {
     } else if (st.captured_piece != Piece::None) {
         df.add_removed(st.captured_piece, to);
     }
+}
 
+// Extract complete DirtyFeatures in-place (zero-copy)
+inline void extract_dirty_features_into(
+    DirtyFeatures& df,
+    const Position& pos_after_move,
+    Color mover_color,
+    Piece moved_piece_before,
+    Move m,
+    const StateInfo& st) noexcept
+{
+    extract_psq_dirty_into(df, mover_color, moved_piece_before, m, st);
+    populate_threat_deltas(pos_after_move, df);
+}
+
+// Extract PSQ-only DirtyFeatures (backward-compatible signature)
+[[nodiscard]] constexpr DirtyFeatures extract_dirty_features(
+    Color mover_color,
+    Piece moved_piece_before,
+    Move m,
+    const StateInfo& st) noexcept
+{
+    DirtyFeatures df{};
+    extract_psq_dirty_into(df, mover_color, moved_piece_before, m, st);
     return df;
+}
+
+// Extract complete DirtyFeatures (PSQ + perspective-independent slider threat deltas) immediately after make_move
+[[nodiscard]] inline DirtyFeatures extract_dirty_features(
+    const Position& pos_after_move,
+    Color mover_color,
+    Piece moved_piece_before,
+    Move m,
+    const StateInfo& st) noexcept
+{
+    DirtyFeatures df{};
+    extract_dirty_features_into(df, pos_after_move, mover_color, moved_piece_before, m, st);
+    return df;
+}
+
+// Extract all active global FT indices ([0..12287] PSQ + [12288..35583] Threats) for a perspective
+inline void extract_active_features(const Position& pos, Color perspective, std::vector<int>& out) {
+    out.clear();
+    const Bitboard king_bb = pos.pieces(perspective, PieceType::King);
+    if (king_bb.empty()) return;
+    const Square ksq = king_bb.lsb();
+    const int bucket = bullet_king_bucket(perspective, ksq);
+
+    // 1. PSQ features [0..12287]
+    for (Square sq : pos.occupancy()) {
+        const Piece p = pos.piece_on(sq);
+        out.push_back(bullet_feature_index(perspective, ksq, bucket, p, sq));
+    }
+
+    // 2. Slider Threat features [12288..35583]
+    const Bitboard occ = pos.occupancy();
+    const Bitboard targets[2] = {
+        pos.pieces(Color::White, PieceType::Queen)  | pos.pieces(Color::White, PieceType::Rook) |
+        pos.pieces(Color::White, PieceType::Bishop) | pos.pieces(Color::White, PieceType::Knight),
+        pos.pieces(Color::Black, PieceType::Queen)  | pos.pieces(Color::Black, PieceType::Rook) |
+        pos.pieces(Color::Black, PieceType::Bishop) | pos.pieces(Color::Black, PieceType::Knight)
+    };
+    constexpr PieceType kAttTypes[3] = { PieceType::Queen, PieceType::Rook, PieceType::Bishop };
+    for (int c_idx = 0; c_idx < 2; ++c_idx) {
+        const Color att_c = static_cast<Color>(c_idx);
+        const Bitboard enemy_targets = targets[c_idx ^ 1];
+        if (enemy_targets.empty()) continue;
+        for (int att_slot = 0; att_slot < 3; ++att_slot) {
+            Bitboard sliders = pos.pieces(att_c, kAttTypes[att_slot]);
+            while (sliders.any()) {
+                const Square from_sq = sliders.pop_lsb();
+                Bitboard hits = slider_attacks_by_slot(att_slot, from_sq, occ) & enemy_targets;
+                while (hits.any()) {
+                    const Square to_sq = hits.pop_lsb();
+                    const int tgt_slot = threat_target_slot(piece_type(pos.piece_on(to_sq)));
+                    assert(tgt_slot >= 0);
+                    out.push_back(static_cast<int>(kPsqInputDims) +
+                                  threat_feature_index(perspective, ksq, att_c, att_slot, from_sq, tgt_slot, to_sq));
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -289,13 +684,15 @@ struct DirtyFeatures {
 // ============================================================================
 
 struct alignas(64) NetworkParameters {
-    // 1. Feature Transformer weights: int16_t[12288 * 1024] (25,165,824 B)
-    alignas(64) std::array<int16_t, kFtInputDims * kFtHalfDims> ft_weights{};
-    // 2. Feature Transformer biases: int16_t[1024] (2,048 B)
+    // 1. PSQ Feature Transformer weights: int16_t[12288 * 1024] (25,165,824 B)
+    alignas(64) std::array<int16_t, kPsqInputDims * kFtHalfDims> psq_ft_weights{};
+    // 2. Slider Threat Feature Transformer weights: int16_t[23296 * 1024] (47,710,208 B)
+    alignas(64) std::array<int16_t, kThreatInputDims * kFtHalfDims> threat_ft_weights{};
+    // 3. Shared Feature Transformer biases: int16_t[1024] (2,048 B)
     alignas(64) std::array<int16_t, kFtHalfDims> ft_biases{};
-    // 3. Output weights: int16_t[8][2048] (32,768 B, layout [bucket][0..1023=stm, 1024..2047=ntm])
+    // 4. Output weights: int16_t[8][2048] (32,768 B, layout [bucket][0..1023=stm, 1024..2047=ntm])
     alignas(64) std::array<std::array<int16_t, 2 * kFtHalfDims>, kNumOutputBuckets> out_weights{};
-    // 4. Output biases: int16_t[8] (16 B, quantized by kQA * kQB)
+    // 5. Output biases: int16_t[8] (16 B, quantized by kQA * kQB)
     alignas(64) std::array<int16_t, kNumOutputBuckets> out_biases{};
 };
 
@@ -649,7 +1046,7 @@ public:
             params_->ft_biases[i] = static_cast<int16_t>((next_val() % 65ULL) - 32ULL);
         }
 
-        // Populate FT weights deterministically with distinct per-bucket, per-piece (including king), and per-square values
+        // Populate PSQ FT weights deterministically with distinct per-bucket, per-piece (including king), and per-square values
         constexpr int16_t kPieceBase[6] = {12, 34, 36, 52, 96, 18};
         for (size_t b = 0; b < kNumInputBuckets; ++b) {
             for (size_t side = 0; side < 2; ++side) {
@@ -658,7 +1055,7 @@ public:
                     const int base = sign * kPieceBase[pt];
                     for (size_t sq = 0; sq < 64; ++sq) {
                         const size_t feat_idx = b * 768 + side * 384 + pt * 64 + sq;
-                        int16_t* w_row = &params_->ft_weights[feat_idx * kFtHalfDims];
+                        int16_t* w_row = &params_->psq_ft_weights[feat_idx * kFtHalfDims];
                         const int center_bonus = 7 - static_cast<int>(
                             std::abs(static_cast<int>(sq & 7) - 3) + std::abs(static_cast<int>(sq >> 3) - 3));
                         for (size_t d = 0; d < kFtHalfDims; ++d) {
@@ -667,6 +1064,17 @@ public:
                         }
                     }
                 }
+            }
+        }
+
+        // Populate Threat FT weights deterministically with distinct non-zero per-ray, per-target, per-direction values
+        for (size_t t_idx = 0; t_idx < kThreatInputDims; ++t_idx) {
+            int16_t* w_row = &params_->threat_ft_weights[t_idx * kFtHalfDims];
+            const int dir_sign = (t_idx < kNumSliderRays * kNumThreatTargets) ? 1 : -1;
+            const int tgt_bonus = 8 + static_cast<int>((t_idx & 3U) * 5U);
+            for (size_t d = 0; d < kFtHalfDims; ++d) {
+                const int jitter = static_cast<int>((((t_idx + 17) * 97 + d * 29) & 31)) - 15;
+                w_row[d] = static_cast<int16_t>(std::clamp(dir_sign * tgt_bonus + jitter, -127, 127));
             }
         }
 
@@ -683,7 +1091,7 @@ public:
     }
 
     // ------------------------------------------------------------------------
-    // Unified in-memory network loader: accepts raw (25,200,656 B) or Bullet 64B-padded (25,200,704 B) binaries
+    // Unified in-memory network loader: accepts raw (72,910,864 B) or Bullet 64B-padded (72,910,912 B) binaries
     // ------------------------------------------------------------------------
     [[nodiscard]] bool load_network_from_memory(const void* data, size_t size) {
         network_loaded_ = false;
@@ -701,9 +1109,10 @@ public:
             return true;
         };
 
-        // Strictly matches Bullet 1.0 SavedFormat order: l0w -> l0b -> l1w (transposed) -> l1b
-        if (!read_bytes(params_->ft_weights.data(), params_->ft_weights.size() * sizeof(int16_t))) return false;
-        if (!read_bytes(params_->ft_biases.data(),  params_->ft_biases.size() * sizeof(int16_t)))  return false;
+        // Strictly matches Bullet 1.0 SavedFormat order: psq_ft_weights -> threat_ft_weights -> ft_biases -> out_weights -> out_biases
+        if (!read_bytes(params_->psq_ft_weights.data(),    params_->psq_ft_weights.size() * sizeof(int16_t)))    return false;
+        if (!read_bytes(params_->threat_ft_weights.data(), params_->threat_ft_weights.size() * sizeof(int16_t))) return false;
+        if (!read_bytes(params_->ft_biases.data(),         params_->ft_biases.size() * sizeof(int16_t)))         return false;
         for (size_t b = 0; b < kNumOutputBuckets; ++b) {
             if (!read_bytes(params_->out_weights[b].data(), params_->out_weights[b].size() * sizeof(int16_t))) {
                 return false;
@@ -761,13 +1170,15 @@ public:
         return load_network_from_memory(buffer.data(), buffer.size());
     }
 
-    // Export raw Bullet 1.0 binary network file (25,200,656 bytes) for local load_network() self-test verification
+    // Export raw Bullet 1.0 binary network file (72,910,864 bytes) for local load_network() self-test verification
     [[nodiscard]] bool save_network(const std::string& path) const {
         std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) return false;
 
-        ofs.write(reinterpret_cast<const char*>(params_->ft_weights.data()),
-                  static_cast<std::streamsize>(params_->ft_weights.size() * sizeof(int16_t)));
+        ofs.write(reinterpret_cast<const char*>(params_->psq_ft_weights.data()),
+                  static_cast<std::streamsize>(params_->psq_ft_weights.size() * sizeof(int16_t)));
+        ofs.write(reinterpret_cast<const char*>(params_->threat_ft_weights.data()),
+                  static_cast<std::streamsize>(params_->threat_ft_weights.size() * sizeof(int16_t)));
         ofs.write(reinterpret_cast<const char*>(params_->ft_biases.data()),
                   static_cast<std::streamsize>(params_->ft_biases.size() * sizeof(int16_t)));
         for (size_t b = 0; b < kNumOutputBuckets; ++b) {
@@ -784,7 +1195,48 @@ public:
     // Full Accumulator Refresh & Incremental Updates (synchronized with make_move / undo_move)
     // ------------------------------------------------------------------------
 
-    // Refresh a single perspective (White or Black); uses FinnyTable incremental diff updates when provided
+    // Helper: collect active threat weight row pointers for the given position and perspective
+    size_t collect_active_threat_rows(
+        const Position& pos,
+        Color perspective,
+        Square ksq,
+        const int16_t** out_rows,
+        size_t max_rows) const noexcept
+    {
+        size_t count = 0;
+        const Bitboard occ = pos.occupancy();
+        const Bitboard targets[2] = {
+            pos.pieces(Color::White, PieceType::Queen)  | pos.pieces(Color::White, PieceType::Rook) |
+            pos.pieces(Color::White, PieceType::Bishop) | pos.pieces(Color::White, PieceType::Knight),
+            pos.pieces(Color::Black, PieceType::Queen)  | pos.pieces(Color::Black, PieceType::Rook) |
+            pos.pieces(Color::Black, PieceType::Bishop) | pos.pieces(Color::Black, PieceType::Knight)
+        };
+        constexpr PieceType kAttTypes[3] = { PieceType::Queen, PieceType::Rook, PieceType::Bishop };
+        for (int c_idx = 0; c_idx < 2; ++c_idx) {
+            const Color att_c = static_cast<Color>(c_idx);
+            const Bitboard enemy_targets = targets[c_idx ^ 1];
+            if (enemy_targets.empty()) continue;
+            for (int att_slot = 0; att_slot < 3; ++att_slot) {
+                Bitboard sliders = pos.pieces(att_c, kAttTypes[att_slot]);
+                while (sliders.any()) {
+                    const Square from_sq = sliders.pop_lsb();
+                    Bitboard hits = slider_attacks_by_slot(att_slot, from_sq, occ) & enemy_targets;
+                    while (hits.any()) {
+                        const Square to_sq = hits.pop_lsb();
+                        const int tgt_slot = threat_target_slot(piece_type(pos.piece_on(to_sq)));
+                        assert(tgt_slot >= 0);
+                        if (count < max_rows) {
+                            const int t_idx = threat_feature_index(perspective, ksq, att_c, att_slot, from_sq, tgt_slot, to_sq);
+                            out_rows[count++] = &params_->threat_ft_weights[static_cast<size_t>(t_idx) * kFtHalfDims];
+                        }
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    // Refresh a single perspective (White or Black): PSQ-only FinnyTable diff + fresh active slider threats
     void refresh_perspective(const Position& pos, Color perspective, Accumulator& acc, FinnyTable* ft = nullptr) const noexcept {
         const Bitboard king_bb = pos.pieces(perspective, PieceType::King);
         if (king_bb.empty()) return;
@@ -793,6 +1245,9 @@ public:
         const bool   h_flip = bullet_h_flip(perspective, ksq) != 0U;
 
         auto& vec = acc[perspective];
+
+        const int16_t* threat_rows[128];
+        const size_t num_threats = collect_active_threat_rows(pos, perspective, ksq, threat_rows, 128);
 
         if (ft != nullptr) {
             if (ft->network_id != network_id_) {
@@ -823,30 +1278,38 @@ public:
                 while (removed.any()) {
                     const Square sq = removed.pop_lsb();
                     const int feat_idx = bullet_feature_index(perspective, ksq, bucket, p, sq);
-                    rem_rows[num_rem++] = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+                    rem_rows[num_rem++] = &params_->psq_ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
                 }
                 while (added.any()) {
                     const Square sq = added.pop_lsb();
                     const int feat_idx = bullet_feature_index(perspective, ksq, bucket, p, sq);
-                    add_rows[num_add++] = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+                    add_rows[num_add++] = &params_->psq_ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
                 }
                 entry.piece_bbs[p_idx] = cur_bb;
             }
 
-            if (num_rem > 0 || num_add > 0) {
+            if (num_rem > 0 || num_add > 0 || num_threats > 0) {
 #if defined(__AVX2__)
-                // Register-blocked update (64 dims = 4 YMM registers per iteration): writes both entry.acc and target vec in one pass
-                for (size_t i = 0; i < kFtHalfDims; i += 64) {
+                // 8-YMM register-blocked single pass: updates PSQ-only entry.acc, then adds active threats into target vec
+                for (size_t i = 0; i < kFtHalfDims; i += 128) {
                     __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i]));
                     __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 16]));
                     __m256i a2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 32]));
                     __m256i a3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 48]));
+                    __m256i a4 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 64]));
+                    __m256i a5 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 80]));
+                    __m256i a6 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 96]));
+                    __m256i a7 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&entry.acc[i + 112]));
                     for (size_t r = 0; r < num_rem; ++r) {
                         const int16_t* w = rem_rows[r] + i;
                         a0 = _mm256_sub_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
                         a1 = _mm256_sub_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
                         a2 = _mm256_sub_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
                         a3 = _mm256_sub_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
+                        a4 = _mm256_sub_epi16(a4, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 64)));
+                        a5 = _mm256_sub_epi16(a5, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 80)));
+                        a6 = _mm256_sub_epi16(a6, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 96)));
+                        a7 = _mm256_sub_epi16(a7, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 112)));
                     }
                     for (size_t a = 0; a < num_add; ++a) {
                         const int16_t* w = add_rows[a] + i;
@@ -854,15 +1317,40 @@ public:
                         a1 = _mm256_add_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
                         a2 = _mm256_add_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
                         a3 = _mm256_add_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
+                        a4 = _mm256_add_epi16(a4, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 64)));
+                        a5 = _mm256_add_epi16(a5, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 80)));
+                        a6 = _mm256_add_epi16(a6, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 96)));
+                        a7 = _mm256_add_epi16(a7, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 112)));
                     }
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i]),      a0);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 16]), a1);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 32]), a2);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 48]), a3);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i]),      a0);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 16]), a1);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 32]), a2);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 48]), a3);
+                    if (num_rem > 0 || num_add > 0) {
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i]),       a0);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 16]),  a1);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 32]),  a2);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 48]),  a3);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 64]),  a4);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 80]),  a5);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 96]),  a6);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(&entry.acc[i + 112]), a7);
+                    }
+                    for (size_t t = 0; t < num_threats; ++t) {
+                        const int16_t* w = threat_rows[t] + i;
+                        a0 = _mm256_add_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+                        a1 = _mm256_add_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+                        a2 = _mm256_add_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+                        a3 = _mm256_add_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
+                        a4 = _mm256_add_epi16(a4, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 64)));
+                        a5 = _mm256_add_epi16(a5, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 80)));
+                        a6 = _mm256_add_epi16(a6, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 96)));
+                        a7 = _mm256_add_epi16(a7, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 112)));
+                    }
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i]),       a0);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 16]),  a1);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 32]),  a2);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 48]),  a3);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 64]),  a4);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 80]),  a5);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 96]),  a6);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 112]), a7);
                 }
 #else
                 for (size_t r = 0; r < num_rem; ++r) {
@@ -878,38 +1366,55 @@ public:
                     }
                 }
                 vec = entry.acc;
+                for (size_t t = 0; t < num_threats; ++t) {
+                    const int16_t* w_row = threat_rows[t];
+                    for (size_t i = 0; i < kFtHalfDims; ++i) {
+                        vec[i] = static_cast<int16_t>(vec[i] + w_row[i]);
+                    }
+                }
 #endif
             } else {
                 vec = entry.acc;
             }
         }
         else {
-            vec = params_->ft_biases;
+            const int16_t* all_rows[160];
+            size_t num_rows = 0;
             for (Square sq : pos.occupancy()) {
                 const Piece p = pos.piece_on(sq);
                 const int feat_idx = bullet_feature_index(perspective, ksq, bucket, p, sq);
-                const int16_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+                all_rows[num_rows++] = &params_->psq_ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+            }
+            for (size_t t = 0; t < num_threats; ++t) {
+                all_rows[num_rows++] = threat_rows[t];
+            }
 #if defined(__AVX2__)
-                for (size_t i = 0; i < kFtHalfDims; i += 64) {
-                    __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&vec[i]));
-                    __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&vec[i + 16]));
-                    __m256i a2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&vec[i + 32]));
-                    __m256i a3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&vec[i + 48]));
-                    a0 = _mm256_add_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i])));
-                    a1 = _mm256_add_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i + 16])));
-                    a2 = _mm256_add_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i + 32])));
-                    a3 = _mm256_add_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i + 48])));
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i]),      a0);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 16]), a1);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 32]), a2);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 48]), a3);
+            for (size_t i = 0; i < kFtHalfDims; i += 64) {
+                __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&params_->ft_biases[i]));
+                __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&params_->ft_biases[i + 16]));
+                __m256i a2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&params_->ft_biases[i + 32]));
+                __m256i a3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&params_->ft_biases[i + 48]));
+                for (size_t r = 0; r < num_rows; ++r) {
+                    const int16_t* w = all_rows[r] + i;
+                    a0 = _mm256_add_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+                    a1 = _mm256_add_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+                    a2 = _mm256_add_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+                    a3 = _mm256_add_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
                 }
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i]),      a0);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 16]), a1);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 32]), a2);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(&vec[i + 48]), a3);
+            }
 #else
+            vec = params_->ft_biases;
+            for (size_t r = 0; r < num_rows; ++r) {
+                const int16_t* w_row = all_rows[r];
                 for (size_t i = 0; i < kFtHalfDims; ++i) {
                     vec[i] = static_cast<int16_t>(vec[i] + w_row[i]);
                 }
-#endif
             }
+#endif
         }
 
         if (perspective == Color::White) {
@@ -1074,17 +1579,17 @@ public:
         const Color us    = pos.side_to_move();
         const Piece moved = pos.piece_on(m.from_sq());
         pos.make_move(m, st);
-        const DirtyFeatures df = extract_dirty_features(us, moved, m, st);
+        const DirtyFeatures df = extract_dirty_features(pos, us, moved, m, st);
         update_on_make_move(pos, df, acc);
     }
 
     // Convenience wrapper: perform Position::undo_move + reverse Accumulator update together
     void undo_move_with_nnue(Position& pos, Move m, const StateInfo& st, Accumulator& acc) const noexcept {
         const Color us = ~pos.side_to_move();
-        const Piece moved_before = m.is_promotion()
-            ? make_piece(us, PieceType::Pawn)
-            : pos.piece_on(m.to_sq());
-        const DirtyFeatures df = extract_dirty_features(us, moved_before, m, st);
+        const Piece moved_before = m.is_castling()
+            ? make_piece(us, PieceType::King)
+            : (m.is_promotion() ? make_piece(us, PieceType::Pawn) : pos.piece_on(m.to_sq()));
+        const DirtyFeatures df = extract_dirty_features(pos, us, moved_before, m, st);
         pos.undo_move(m, st);
         update_on_undo_move(pos, df, acc);
     }
@@ -1176,7 +1681,7 @@ public:
     [[nodiscard]] const NetworkParameters& parameters() const noexcept { return *params_; }
     [[nodiscard]] bool is_network_loaded() const noexcept { return network_loaded_; }
 
-    // Zero-copy single-pass vectorized fused kernel: reads baseline from src, applies sub(removed) + add(added), and writes directly to dst
+    // Zero-copy single-pass vectorized fused kernel: reads baseline from src, applies PSQ + Threat deltas, and writes directly to dst
     void apply_delta_perspective(
         Color perspective,
         Square ksq,
@@ -1185,141 +1690,173 @@ public:
         const std::array<int16_t, kFtHalfDims>& src,
         std::array<int16_t, kFtHalfDims>& dst) const noexcept
     {
-        // Quiet moves and quiet promotions (1 removed, 1 added): 128-dim aligned single-pass fused pipeline
-        if (df.num_removed == 1 && df.num_added == 1) {
-            const int feat_rem0 = bullet_feature_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq);
-            const int16_t* w_rem0 = &params_->ft_weights[static_cast<size_t>(feat_rem0) * kFtHalfDims];
-            const int feat_add0 = bullet_feature_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq);
-            const int16_t* w_add0 = &params_->ft_weights[static_cast<size_t>(feat_add0) * kFtHalfDims];
+        // Fast paths when no slider threats changed (very common for pawn/knight/king moves)
+        if (df.num_rem_threats == 0 && df.num_add_threats == 0) {
+            if (df.num_removed == 1 && df.num_added == 1) {
+                const int feat_rem0 = bullet_feature_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq);
+                const int16_t* w_rem0 = &params_->psq_ft_weights[static_cast<size_t>(feat_rem0) * kFtHalfDims];
+                const int feat_add0 = bullet_feature_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq);
+                const int16_t* w_add0 = &params_->psq_ft_weights[static_cast<size_t>(feat_add0) * kFtHalfDims];
 
 #if defined(__AVX2__)
-            for (size_t i = 0; i < kFtHalfDims; i += 64) {
-                __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
-                __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
-                __m256i s2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 32]));
-                __m256i s3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 48]));
-                __m256i wr0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i]));
-                __m256i wr1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 16]));
-                __m256i wr2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 32]));
-                __m256i wr3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 48]));
-                __m256i wa0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i]));
-                __m256i wa1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 16]));
-                __m256i wa2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 32]));
-                __m256i wa3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 48]));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),      _mm256_add_epi16(_mm256_sub_epi16(s0, wr0), wa0));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]), _mm256_add_epi16(_mm256_sub_epi16(s1, wr1), wa1));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 32]), _mm256_add_epi16(_mm256_sub_epi16(s2, wr2), wa2));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 48]), _mm256_add_epi16(_mm256_sub_epi16(s3, wr3), wa3));
-            }
+                for (size_t i = 0; i < kFtHalfDims; i += 64) {
+                    __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
+                    __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
+                    __m256i s2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 32]));
+                    __m256i s3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 48]));
+                    __m256i wr0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i]));
+                    __m256i wr1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 16]));
+                    __m256i wr2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 32]));
+                    __m256i wr3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 48]));
+                    __m256i wa0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i]));
+                    __m256i wa1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 16]));
+                    __m256i wa2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 32]));
+                    __m256i wa3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 48]));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),      _mm256_add_epi16(_mm256_sub_epi16(s0, wr0), wa0));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]), _mm256_add_epi16(_mm256_sub_epi16(s1, wr1), wa1));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 32]), _mm256_add_epi16(_mm256_sub_epi16(s2, wr2), wa2));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 48]), _mm256_add_epi16(_mm256_sub_epi16(s3, wr3), wa3));
+                }
 #else
-            for (size_t i = 0; i < kFtHalfDims; ++i) {
-                dst[i] = static_cast<int16_t>(src[i] - w_rem0[i] + w_add0[i]);
-            }
+                for (size_t i = 0; i < kFtHalfDims; ++i) {
+                    dst[i] = static_cast<int16_t>(src[i] - w_rem0[i] + w_add0[i]);
+                }
 #endif
-            return;
-        }
+                return;
+            }
 
-        // Standard captures, capture-promotions, and en passant captures (2 removed, 1 added): single-pass aligned AVX2 fused pipeline
-        if (df.num_removed == 2 && df.num_added == 1) {
-            const int feat_rem0 = bullet_feature_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq);
-            const int16_t* w_rem0 = &params_->ft_weights[static_cast<size_t>(feat_rem0) * kFtHalfDims];
-            const int feat_rem1 = bullet_feature_index(perspective, ksq, bucket, df.removed[1].piece, df.removed[1].sq);
-            const int16_t* w_rem1 = &params_->ft_weights[static_cast<size_t>(feat_rem1) * kFtHalfDims];
-            const int feat_add0 = bullet_feature_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq);
-            const int16_t* w_add0 = &params_->ft_weights[static_cast<size_t>(feat_add0) * kFtHalfDims];
+            if (df.num_removed == 2 && df.num_added == 1) {
+                const int feat_rem0 = bullet_feature_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq);
+                const int16_t* w_rem0 = &params_->psq_ft_weights[static_cast<size_t>(feat_rem0) * kFtHalfDims];
+                const int feat_rem1 = bullet_feature_index(perspective, ksq, bucket, df.removed[1].piece, df.removed[1].sq);
+                const int16_t* w_rem1 = &params_->psq_ft_weights[static_cast<size_t>(feat_rem1) * kFtHalfDims];
+                const int feat_add0 = bullet_feature_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq);
+                const int16_t* w_add0 = &params_->psq_ft_weights[static_cast<size_t>(feat_add0) * kFtHalfDims];
 
 #if defined(__AVX2__)
-            for (size_t i = 0; i < kFtHalfDims; i += 64) {
-                __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
-                __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
-                __m256i s2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 32]));
-                __m256i s3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 48]));
-                __m256i r00 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i]));
-                __m256i r01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 16]));
-                __m256i r02 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 32]));
-                __m256i r03 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 48]));
-                __m256i r10 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i]));
-                __m256i r11 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 16]));
-                __m256i r12 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 32]));
-                __m256i r13 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 48]));
-                __m256i a00 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i]));
-                __m256i a01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 16]));
-                __m256i a02 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 32]));
-                __m256i a03 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 48]));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),      _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s0, r00), r10), a00));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s1, r01), r11), a01));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 32]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s2, r02), r12), a02));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 48]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s3, r03), r13), a03));
-            }
+                for (size_t i = 0; i < kFtHalfDims; i += 64) {
+                    __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
+                    __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
+                    __m256i s2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 32]));
+                    __m256i s3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 48]));
+                    __m256i r00 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i]));
+                    __m256i r01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 16]));
+                    __m256i r02 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 32]));
+                    __m256i r03 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 48]));
+                    __m256i r10 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i]));
+                    __m256i r11 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 16]));
+                    __m256i r12 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 32]));
+                    __m256i r13 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 48]));
+                    __m256i a00 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i]));
+                    __m256i a01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 16]));
+                    __m256i a02 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 32]));
+                    __m256i a03 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 48]));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),      _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s0, r00), r10), a00));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s1, r01), r11), a01));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 32]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s2, r02), r12), a02));
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 48]), _mm256_add_epi16(_mm256_sub_epi16(_mm256_sub_epi16(s3, r03), r13), a03));
+                }
 #else
-            for (size_t i = 0; i < kFtHalfDims; ++i) {
-                dst[i] = static_cast<int16_t>(src[i] - w_rem0[i] - w_rem1[i] + w_add0[i]);
-            }
+                for (size_t i = 0; i < kFtHalfDims; ++i) {
+                    dst[i] = static_cast<int16_t>(src[i] - w_rem0[i] - w_rem1[i] + w_add0[i]);
+                }
 #endif
-            return;
+                return;
+            }
         }
 
-        // Castling (2 removed, 2 added): single-pass fused write
-        if (df.num_removed == 2 && df.num_added == 2) {
-            const int16_t* w_rem0 = &params_->ft_weights[static_cast<size_t>(bullet_feature_index(perspective, ksq, bucket, df.removed[0].piece, df.removed[0].sq)) * kFtHalfDims];
-            const int16_t* w_rem1 = &params_->ft_weights[static_cast<size_t>(bullet_feature_index(perspective, ksq, bucket, df.removed[1].piece, df.removed[1].sq)) * kFtHalfDims];
-            const int16_t* w_add0 = &params_->ft_weights[static_cast<size_t>(bullet_feature_index(perspective, ksq, bucket, df.added[0].piece, df.added[0].sq)) * kFtHalfDims];
-            const int16_t* w_add1 = &params_->ft_weights[static_cast<size_t>(bullet_feature_index(perspective, ksq, bucket, df.added[1].piece, df.added[1].sq)) * kFtHalfDims];
-#if defined(__AVX2__)
-            for (size_t i = 0; i < kFtHalfDims; i += 32) {
-                __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
-                __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
-                s0 = _mm256_sub_epi16(s0, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i])));
-                s1 = _mm256_sub_epi16(s1, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem0[i + 16])));
-                s0 = _mm256_sub_epi16(s0, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i])));
-                s1 = _mm256_sub_epi16(s1, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_rem1[i + 16])));
-                s0 = _mm256_add_epi16(s0, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i])));
-                s1 = _mm256_add_epi16(s1, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add0[i + 16])));
-                s0 = _mm256_add_epi16(s0, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add1[i])));
-                s1 = _mm256_add_epi16(s1, _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_add1[i + 16])));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),      s0);
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]), s1);
-            }
-#else
-            for (size_t i = 0; i < kFtHalfDims; ++i) {
-                dst[i] = static_cast<int16_t>(src[i] - w_rem0[i] - w_rem1[i] + w_add0[i] + w_add1[i]);
-            }
-#endif
-            return;
-        }
+        // General single-pass register-blocked fused kernel (PSQ + Slider Threats combined)
+        const int16_t* rem_rows[DirtyFeatures::kMaxChanged + DirtyFeatures::kMaxThreatChanged];
+        const int16_t* add_rows[DirtyFeatures::kMaxChanged + DirtyFeatures::kMaxThreatChanged];
+        size_t num_rem = 0;
+        size_t num_add = 0;
 
-        // Generic fallback (e.g. 0 removed / 0 added): copies src only when needed
-        dst = src;
         for (size_t r = 0; r < df.num_removed; ++r) {
             const int feat_idx = bullet_feature_index(perspective, ksq, bucket, df.removed[r].piece, df.removed[r].sq);
-            const int16_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
-#if defined(__AVX2__)
-            for (size_t i = 0; i < kFtHalfDims; i += 16) {
-                __m256i d = _mm256_load_si256(reinterpret_cast<const __m256i*>(&dst[i]));
-                __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i]));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]), _mm256_sub_epi16(d, w));
-            }
-#else
-            for (size_t i = 0; i < kFtHalfDims; ++i) {
-                dst[i] = static_cast<int16_t>(dst[i] - w_row[i]);
-            }
-#endif
+            rem_rows[num_rem++] = &params_->psq_ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+        }
+        for (size_t t = 0; t < df.num_rem_threats; ++t) {
+            const ThreatDelta td = df.rem_threats[t];
+            const int t_idx = threat_feature_index(perspective, ksq, td.att_color(), td.att_slot(), td.from_sq(), td.tgt_slot(), td.to_sq());
+            rem_rows[num_rem++] = &params_->threat_ft_weights[static_cast<size_t>(t_idx) * kFtHalfDims];
         }
         for (size_t a = 0; a < df.num_added; ++a) {
             const int feat_idx = bullet_feature_index(perspective, ksq, bucket, df.added[a].piece, df.added[a].sq);
-            const int16_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+            add_rows[num_add++] = &params_->psq_ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
+        }
+        for (size_t t = 0; t < df.num_add_threats; ++t) {
+            const ThreatDelta td = df.add_threats[t];
+            const int t_idx = threat_feature_index(perspective, ksq, td.att_color(), td.att_slot(), td.from_sq(), td.tgt_slot(), td.to_sq());
+            add_rows[num_add++] = &params_->threat_ft_weights[static_cast<size_t>(t_idx) * kFtHalfDims];
+        }
+
 #if defined(__AVX2__)
-            for (size_t i = 0; i < kFtHalfDims; i += 16) {
-                __m256i d = _mm256_load_si256(reinterpret_cast<const __m256i*>(&dst[i]));
-                __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i]));
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]), _mm256_add_epi16(d, w));
+        // Prefetch first block of threat weight rows (45.5 MiB table often misses L3)
+        for (size_t r = df.num_removed; r < num_rem; ++r) {
+            _mm_prefetch(reinterpret_cast<const char*>(rem_rows[r]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(rem_rows[r] + 32), _MM_HINT_T0);
+        }
+        for (size_t a = df.num_added; a < num_add; ++a) {
+            _mm_prefetch(reinterpret_cast<const char*>(add_rows[a]), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(add_rows[a] + 32), _MM_HINT_T0);
+        }
+
+        // 8-YMM register-blocked single pass (128 int16 = 256 bytes per iteration)
+        for (size_t i = 0; i < kFtHalfDims; i += 128) {
+            __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i]));
+            __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 16]));
+            __m256i a2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 32]));
+            __m256i a3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 48]));
+            __m256i a4 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 64]));
+            __m256i a5 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 80]));
+            __m256i a6 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 96]));
+            __m256i a7 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&src[i + 112]));
+            for (size_t r = 0; r < num_rem; ++r) {
+                const int16_t* w = rem_rows[r] + i;
+                a0 = _mm256_sub_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+                a1 = _mm256_sub_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+                a2 = _mm256_sub_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+                a3 = _mm256_sub_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
+                a4 = _mm256_sub_epi16(a4, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 64)));
+                a5 = _mm256_sub_epi16(a5, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 80)));
+                a6 = _mm256_sub_epi16(a6, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 96)));
+                a7 = _mm256_sub_epi16(a7, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 112)));
             }
+            for (size_t a = 0; a < num_add; ++a) {
+                const int16_t* w = add_rows[a] + i;
+                a0 = _mm256_add_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+                a1 = _mm256_add_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+                a2 = _mm256_add_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+                a3 = _mm256_add_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
+                a4 = _mm256_add_epi16(a4, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 64)));
+                a5 = _mm256_add_epi16(a5, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 80)));
+                a6 = _mm256_add_epi16(a6, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 96)));
+                a7 = _mm256_add_epi16(a7, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 112)));
+            }
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i]),       a0);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 16]),  a1);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 32]),  a2);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 48]),  a3);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 64]),  a4);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 80]),  a5);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 96]),  a6);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&dst[i + 112]), a7);
+        }
 #else
+        dst = src;
+        for (size_t r = 0; r < num_rem; ++r) {
+            const int16_t* w_row = rem_rows[r];
+            for (size_t i = 0; i < kFtHalfDims; ++i) {
+                dst[i] = static_cast<int16_t>(dst[i] - w_row[i]);
+            }
+        }
+        for (size_t a = 0; a < num_add; ++a) {
+            const int16_t* w_row = add_rows[a];
             for (size_t i = 0; i < kFtHalfDims; ++i) {
                 dst[i] = static_cast<int16_t>(dst[i] + w_row[i]);
             }
-#endif
         }
+#endif
     }
 
     void apply_delta_perspective(
@@ -1330,55 +1867,74 @@ public:
         std::array<int16_t, kFtHalfDims>& acc_vec,
         bool reverse) const noexcept
     {
-        // Forward make_move: subtract removed, add added
-        // Reverse undo_move: add removed, subtract added
+        const int16_t* rem_rows[DirtyFeatures::kMaxChanged + DirtyFeatures::kMaxThreatChanged];
+        const int16_t* add_rows[DirtyFeatures::kMaxChanged + DirtyFeatures::kMaxThreatChanged];
+        size_t num_rem = 0;
+        size_t num_add = 0;
+
         for (size_t r = 0; r < df.num_removed; ++r) {
             const int feat_idx = bullet_feature_index(perspective, ksq, bucket, df.removed[r].piece, df.removed[r].sq);
-            const int16_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
-#if defined(__AVX2__)
-            for (size_t i = 0; i < kFtHalfDims; i += 16) {
-                __m256i w16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i]));
-                __m256i a16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&acc_vec[i]));
-                a16 = (!reverse) ? _mm256_sub_epi16(a16, w16) : _mm256_add_epi16(a16, w16);
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&acc_vec[i]), a16);
-            }
-#else
-            if (!reverse) {
-                for (size_t i = 0; i < kFtHalfDims; ++i) {
-                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] - w_row[i]);
-                }
-            }
-            else {
-                for (size_t i = 0; i < kFtHalfDims; ++i) {
-                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] + w_row[i]);
-                }
-            }
-#endif
+            rem_rows[num_rem++] = &params_->psq_ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
         }
-
+        for (size_t t = 0; t < df.num_rem_threats; ++t) {
+            const ThreatDelta td = df.rem_threats[t];
+            const int t_idx = threat_feature_index(perspective, ksq, td.att_color(), td.att_slot(), td.from_sq(), td.tgt_slot(), td.to_sq());
+            rem_rows[num_rem++] = &params_->threat_ft_weights[static_cast<size_t>(t_idx) * kFtHalfDims];
+        }
         for (size_t a = 0; a < df.num_added; ++a) {
             const int feat_idx = bullet_feature_index(perspective, ksq, bucket, df.added[a].piece, df.added[a].sq);
-            const int16_t* w_row = &params_->ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
-#if defined(__AVX2__)
-            for (size_t i = 0; i < kFtHalfDims; i += 16) {
-                __m256i w16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&w_row[i]));
-                __m256i a16 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&acc_vec[i]));
-                a16 = (!reverse) ? _mm256_add_epi16(a16, w16) : _mm256_sub_epi16(a16, w16);
-                _mm256_store_si256(reinterpret_cast<__m256i*>(&acc_vec[i]), a16);
-            }
-#else
-            if (!reverse) {
-                for (size_t i = 0; i < kFtHalfDims; ++i) {
-                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] + w_row[i]);
-                }
-            }
-            else {
-                for (size_t i = 0; i < kFtHalfDims; ++i) {
-                    acc_vec[i] = static_cast<int16_t>(acc_vec[i] - w_row[i]);
-                }
-            }
-#endif
+            add_rows[num_add++] = &params_->psq_ft_weights[static_cast<size_t>(feat_idx) * kFtHalfDims];
         }
+        for (size_t t = 0; t < df.num_add_threats; ++t) {
+            const ThreatDelta td = df.add_threats[t];
+            const int t_idx = threat_feature_index(perspective, ksq, td.att_color(), td.att_slot(), td.from_sq(), td.tgt_slot(), td.to_sq());
+            add_rows[num_add++] = &params_->threat_ft_weights[static_cast<size_t>(t_idx) * kFtHalfDims];
+        }
+
+        const int16_t** sub_list = reverse ? add_rows : rem_rows;
+        const size_t    num_sub  = reverse ? num_add  : num_rem;
+        const int16_t** inc_list = reverse ? rem_rows : add_rows;
+        const size_t    num_inc  = reverse ? num_rem  : num_add;
+
+#if defined(__AVX2__)
+        for (size_t i = 0; i < kFtHalfDims; i += 64) {
+            __m256i a0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&acc_vec[i]));
+            __m256i a1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&acc_vec[i + 16]));
+            __m256i a2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&acc_vec[i + 32]));
+            __m256i a3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&acc_vec[i + 48]));
+            for (size_t r = 0; r < num_sub; ++r) {
+                const int16_t* w = sub_list[r] + i;
+                a0 = _mm256_sub_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+                a1 = _mm256_sub_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+                a2 = _mm256_sub_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+                a3 = _mm256_sub_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
+            }
+            for (size_t a = 0; a < num_inc; ++a) {
+                const int16_t* w = inc_list[a] + i;
+                a0 = _mm256_add_epi16(a0, _mm256_load_si256(reinterpret_cast<const __m256i*>(w)));
+                a1 = _mm256_add_epi16(a1, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 16)));
+                a2 = _mm256_add_epi16(a2, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 32)));
+                a3 = _mm256_add_epi16(a3, _mm256_load_si256(reinterpret_cast<const __m256i*>(w + 48)));
+            }
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&acc_vec[i]),      a0);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&acc_vec[i + 16]), a1);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&acc_vec[i + 32]), a2);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&acc_vec[i + 48]), a3);
+        }
+#else
+        for (size_t r = 0; r < num_sub; ++r) {
+            const int16_t* w_row = sub_list[r];
+            for (size_t i = 0; i < kFtHalfDims; ++i) {
+                acc_vec[i] = static_cast<int16_t>(acc_vec[i] - w_row[i]);
+            }
+        }
+        for (size_t a = 0; a < num_inc; ++a) {
+            const int16_t* w_row = inc_list[a];
+            for (size_t i = 0; i < kFtHalfDims; ++i) {
+                acc_vec[i] = static_cast<int16_t>(acc_vec[i] + w_row[i]);
+            }
+        }
+#endif
     }
 
 private:
@@ -1408,13 +1964,66 @@ int main(int argc, char* argv[]) {
         }
     };
 
-    std::cout << "=== SparkFish C++20 Engine (nnue.hpp) - Bullet 1.0 (768x16hm)->1024x2->1x8 Self-Test ===\n";
+    if (argc >= 4 && std::string_view(argv[1]) == "--eval-fen") {
+        nnue::Evaluator ev;
+        require(ev.load_network(argv[2]), "eval-fen load_network failed");
+        Position fp;
+        require(fp.set_from_fen(argv[3]), "eval-fen FEN parse failed");
+        nnue::Accumulator a{};
+        ev.refresh_accumulator(fp, a, nullptr);
+        std::cout << ev.evaluate(fp, a) << "\n";
+        return 0;
+    }
+
+    if (argc >= 3 && std::string_view(argv[1]) == "--dump-features") {
+        const bool is_960 = (argc >= 4 && std::string_view(argv[3]) == "960");
+        Position fp;
+        require(fp.set_from_fen(argv[2], is_960), "dump-features FEN parse failed");
+        const Color stm = fp.side_to_move();
+        const Color ntm = ~stm;
+        std::vector<int> stm_feats, ntm_feats;
+        nnue::extract_active_features(fp, stm, stm_feats);
+        nnue::extract_active_features(fp, ntm, ntm_feats);
+        std::sort(stm_feats.begin(), stm_feats.end());
+        std::sort(ntm_feats.begin(), ntm_feats.end());
+        std::cout << "STM:";
+        for (int idx : stm_feats) std::cout << ' ' << idx;
+        std::cout << "\nNTM:";
+        for (int idx : ntm_feats) std::cout << ' ' << idx;
+        std::cout << "\n";
+        return 0;
+    }
+
+    std::cout << "=== SparkFish C++20 Engine (nnue.hpp) - Parallel PSQ(768x16hm) + SliderThreats(23296) -> 1024x2 -> 1x8 Self-Test ===\n";
     std::cout << "Raw Size    : " << nnue::kRawFileSize << " bytes\n";
     std::cout << "Padded Size : " << nnue::kPaddedFileSize << " bytes (64B Bullet alignment)\n";
 
+    // 0. Verify compile-time ray table against explicit triple-loop enumeration [0..2911]
+    {
+        int expected_id = 0;
+        for (int att = 0; att < 3; ++att) {
+            const bool do_orth = (att == 0 || att == 1);
+            const bool do_diag = (att == 0 || att == 2);
+            for (uint8_t from = 0; from < 64U; ++from) {
+                const int fr = static_cast<int>(from >> 3U), ff = static_cast<int>(from & 7U);
+                for (uint8_t to = 0; to < 64U; ++to) {
+                    if (from == to) continue;
+                    const int tr = static_cast<int>(to >> 3U), tf = static_cast<int>(to & 7U);
+                    const int dr = tr - fr, df = tf - ff;
+                    if ((do_orth && (dr == 0 || df == 0)) || (do_diag && (dr == df || dr == -df))) {
+                        require(nnue::slider_ray_id(att, from, to) == expected_id, "slider_ray_id mismatch");
+                        ++expected_id;
+                    }
+                }
+            }
+        }
+        require(expected_id == static_cast<int>(nnue::kNumSliderRays), "ray enumeration count != 2912");
+        std::cout << "[PASS] Compile-time {Q,R,B} ray table verified: 2,912 directed rays (1456+896+560) == 23,296 threat dims\n";
+    }
+
     nnue::Evaluator evaluator;
 
-    // 1. Verify save_network + load_network (raw 25,200,656 B) and load_network_from_memory (64B-padded 25,200,704 B)
+    // 1. Verify save_network + load_network (raw 72,910,864 B) and load_network_from_memory (64B-padded 72,910,912 B)
     const bool use_temp = (argc <= 1);
     const std::string net_path = use_temp
         ? (std::filesystem::temp_directory_path() / "sparkfish_bullet_test.nnue").string()
@@ -1440,7 +2049,7 @@ int main(int argc, char* argv[]) {
         require(evaluator.load_network_from_memory(padded.data(), padded.size()), "reload padded network failed");
         std::error_code ec;
         std::filesystem::remove(net_path, ec);
-        std::cout << "[PASS] 64B-padded Bullet load_network_from_memory (25,200,704 B) verified\n";
+        std::cout << "[PASS] 64B-padded Bullet load_network_from_memory (" << nnue::kPaddedFileSize << " B) verified\n";
     }
 
     auto scalar_eval_ref = [&](const Position& p, const nnue::Accumulator& a) -> int {
@@ -1511,7 +2120,7 @@ int main(int argc, char* argv[]) {
         const Piece moved = kp.piece_on(Square::c3);
         StateInfo kst{};
         kp.make_move(kc_cap, kst);
-        const nnue::DirtyFeatures df = nnue::extract_dirty_features(us, moved, kc_cap, kst);
+        const nnue::DirtyFeatures df = nnue::extract_dirty_features(kp, us, moved, kc_cap, kst);
         require(df.white_king_moved && df.num_removed == 2 && df.num_added == 1, "king capture dirty flags mismatch");
         require(df.removed[0].piece == Piece::WhiteKing && df.removed[0].sq == Square::c3, "king old_sq missing in dirty");
         require(df.added[0].piece == Piece::WhiteKing && df.added[0].sq == Square::d3, "king new_sq missing in dirty");
@@ -1532,7 +2141,7 @@ int main(int argc, char* argv[]) {
         StateInfo bkst{};
         const Piece b_moved = kp.piece_on(Square::f6);
         kp.make_move(bk_quiet, bkst);
-        const nnue::DirtyFeatures bdf = nnue::extract_dirty_features(Color::Black, b_moved, bk_quiet, bkst);
+        const nnue::DirtyFeatures bdf = nnue::extract_dirty_features(kp, Color::Black, b_moved, bk_quiet, bkst);
         require(bdf.black_king_moved && bdf.removed[0].sq == Square::f6 && bdf.added[0].sq == Square::e6, "black king dirty mismatch");
 
         nnue::Accumulator child2_acc{}, full2_acc{};
@@ -1572,7 +2181,7 @@ int main(int argc, char* argv[]) {
         StateInfo cst{};
         const Piece k_moved = dp.piece_on(Square::e1);
         dp.make_move(castle, cst);
-        const nnue::DirtyFeatures cdf = nnue::extract_dirty_features(Color::White, k_moved, castle, cst);
+        const nnue::DirtyFeatures cdf = nnue::extract_dirty_features(dp, Color::White, k_moved, castle, cst);
         evaluator.update_on_make_move(dp, cdf, acc_ft, child_ft, &ft);
         evaluator.refresh_accumulator(dp, acc_noft, nullptr);
         require(child_ft.white == acc_noft.white && child_ft.black == acc_noft.black, "castling FinnyTable != scratch");
@@ -1586,7 +2195,7 @@ int main(int argc, char* argv[]) {
         StateInfo s1{}, s2{};
         const Move k_de(Square::d1, Square::e1, MoveFlag::Quiet);
         ep.make_move(k_de, s1);
-        evaluator.update_on_make_move(ep, nnue::extract_dirty_features(Color::White, Piece::WhiteKing, k_de, s1), a0, a1, &ft);
+        evaluator.update_on_make_move(ep, nnue::extract_dirty_features(ep, Color::White, Piece::WhiteKing, k_de, s1), a0, a1, &ft);
         evaluator.refresh_accumulator(ep, ref1, nullptr);
         require(a1.white == ref1.white && a1.black == ref1.black, "d1->e1 FinnyTable != scratch");
         require(evaluator.evaluate(ep, a1) == evaluator.evaluate(ep, ref1), "d1->e1 score mismatch");
@@ -1594,14 +2203,108 @@ int main(int argc, char* argv[]) {
         // Black dummy move then White Ke1 -> Kd1 back across d/e file
         const Move bk(Square::e8, Square::d8, MoveFlag::Quiet);
         ep.make_move(bk, s2);
-        evaluator.update_on_make_move(ep, nnue::extract_dirty_features(Color::Black, Piece::BlackKing, bk, s2), a1, a2, &ft);
+        evaluator.update_on_make_move(ep, nnue::extract_dirty_features(ep, Color::Black, Piece::BlackKing, bk, s2), a1, a2, &ft);
         evaluator.refresh_accumulator(ep, ref2, nullptr);
         require(a2.white == ref2.white && a2.black == ref2.black, "e8->d8 FinnyTable != scratch");
         require(evaluator.evaluate(ep, a2) == evaluator.evaluate(ep, ref2), "e8->d8 score mismatch");
         std::cout << "[PASS] King d/e file mirror crossing (d1->e1 & e8->d8) & castling FinnyTable == full refresh\n";
     }
 
-    std::cout << "=== All Bullet 1.0 NNUE Self-Tests Passed! ===\n";
+    // 5. Exhaustive legal-move sweep across tactical FENs:
+    //    covers captures, promotions (Q/R/B/N), en passant opening rays, discovered attacks,
+    //    ray blocking, same-type recaptures, castling, Chess960 stay/swap castling, and d/e king crossing.
+    {
+        struct TestCase { const char* name; const char* fen; bool chess960; };
+        constexpr TestCase kCases[] = {
+            {"kiwipete", "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", false},
+            {"en_passant_discovered_ray", "4k3/8/8/1r1pP2N/2b5/8/4Q3/R3K2R w KQ d6 0 1", false},
+            {"promotions_and_recaptures", "1n1r2k1/2P3P1/8/1b3q2/8/1B3Q2/2p3p1/1N1R2K1 w - - 0 1", false},
+            {"discovered_blocking_crossfire", "r2q1rk1/1b2bppp/p2p1n2/1pp1n3/3NP3/1BN1BQ2/PPP2PPP/R3R1K1 w - - 0 1", false},
+            {"chess960_stay_and_swap", "1r1k3r/2q2n2/8/3b4/3B4/8/2Q2N2/1R1K2R1 w BGbg - 0 1", true},
+            {"chess960_stay_g1h1", "4k2r/2q2n2/8/3b4/3B4/8/2Q2N2/4b1KR w Hh - 0 1", true},
+            {"chess960_swap_f1g1", "4k2r/2q2n2/8/3b4/3B4/8/2Q2N2/3b1KR1 w Gh - 0 1", true},
+        };
+
+        nnue::FinnyTable ft{};
+        size_t total_moves_checked = 0;
+        for (const auto& tc : kCases) {
+            Position p;
+            require(p.set_from_fen(tc.fen, tc.chess960), tc.name);
+            nnue::Accumulator root_acc{}, root_ref{};
+            evaluator.refresh_accumulator(p, root_acc, &ft);
+            evaluator.refresh_accumulator(p, root_ref, nullptr);
+            require(root_acc.white == root_ref.white && root_acc.black == root_ref.black, "root Finny != full");
+
+            MoveList moves;
+            generate_legal_moves(p, moves);
+            for (Move m : moves) {
+                const Color us = p.side_to_move();
+                const Piece moved = p.piece_on(m.from_sq());
+                StateInfo st{};
+                p.make_move(m, st);
+                const nnue::DirtyFeatures df = nnue::extract_dirty_features(p, us, moved, m, st);
+
+                nnue::Accumulator child_acc{}, inplace_acc = root_acc, full_acc{};
+                evaluator.update_on_make_move(p, df, root_acc, child_acc, &ft);
+                evaluator.update_on_make_move(p, df, inplace_acc);
+                evaluator.refresh_accumulator(p, full_acc, nullptr);
+
+                require(child_acc.white == full_acc.white && child_acc.black == full_acc.black, tc.name);
+                require(inplace_acc.white == full_acc.white && inplace_acc.black == full_acc.black, tc.name);
+                require(evaluator.evaluate(p, child_acc) == evaluator.evaluate(p, full_acc), tc.name);
+
+                // Undo and confirm exact bit-level restoration
+                p.undo_move(m, st);
+                evaluator.update_on_undo_move(p, df, inplace_acc);
+                require(inplace_acc.white == root_ref.white && inplace_acc.black == root_ref.black, tc.name);
+                ++total_moves_checked;
+            }
+        }
+        std::cout << "[PASS] Exhaustive 1-ply sweep (" << total_moves_checked
+                  << " legal moves incl. EP/promo/discovered/blocking/960): 100% bit-exact\n";
+    }
+
+    // 6. Multi-ply lazy accumulator catch-up simulation (replaying saved DirtyFeatures when pos is already 4 plies ahead)
+    {
+        Position p;
+        require(p.set_from_fen("r2q1rk1/1b2bppp/p2p1n2/1pp1n3/3NP3/1BN1BQ2/PPP2PPP/R3R1K1 w - - 0 1"), "lazy FEN failed");
+        nnue::FinnyTable ft{};
+        nnue::Accumulator stack[5]{};
+        nnue::DirtyFeatures dfs[4]{};
+        StateInfo sts[4]{};
+        Move chosen[4]{};
+
+        evaluator.refresh_accumulator(p, stack[0], &ft);
+        for (int ply = 0; ply < 4; ++ply) {
+            MoveList leg;
+            generate_legal_moves(p, leg);
+            require(!leg.empty(), "lazy test had no legal moves");
+            // Pick a non-king move with interesting piece interaction (mid-list)
+            Move m = leg[leg.size() / 2];
+            for (Move cand : leg) {
+                if (piece_type(p.piece_on(cand.from_sq())) != PieceType::King) {
+                    m = cand;
+                    if (cand.is_capture()) break;
+                }
+            }
+            chosen[ply] = m;
+            const Color us = p.side_to_move();
+            const Piece moved = p.piece_on(m.from_sq());
+            p.make_move(m, sts[ply]);
+            dfs[ply] = nnue::extract_dirty_features(p, us, moved, m, sts[ply]);
+        }
+        // Now p is ALREADY at ply 4; replay stack[0] -> stack[1] -> stack[2] -> stack[3] -> stack[4]
+        for (int ply = 0; ply < 4; ++ply) {
+            evaluator.update_on_make_move(p, dfs[ply], stack[ply], stack[ply + 1], &ft);
+        }
+        nnue::Accumulator full_end{};
+        evaluator.refresh_accumulator(p, full_end, nullptr);
+        require(stack[4].white == full_end.white && stack[4].black == full_end.black, "4-ply lazy catch-up != full refresh");
+        require(evaluator.evaluate(p, stack[4]) == evaluator.evaluate(p, full_end), "4-ply lazy catch-up score mismatch");
+        std::cout << "[PASS] 4-ply lazy accumulator catch-up (replaying saved DirtyFeatures at final pos) == full refresh\n";
+    }
+
+    std::cout << "=== All Parallel PSQ + SliderThreats NNUE Self-Tests Passed! ===\n";
     return 0;
 }
 #endif

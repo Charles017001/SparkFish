@@ -1,5 +1,5 @@
 # ============================================================================
-# SparkFish-261214L5 Cross-Platform & OpenBench Makefile
+# SparkFish-261221L7 Cross-Platform & OpenBench Makefile (PSQ + Slider Threats NNUE)
 #
 # Directory layout:
 #   src/main.cpp, src/*.hpp, src/syzygy/tbprobe.c
@@ -7,7 +7,7 @@
 # Usage:
 #   - OpenBench standard : make EXE=<out> EVALFILE=<path/to/net.bin>
 #   - Linux GCC / Clang  : make [avx512 | avx2-bmi2 | avx2 | sse41 | native]
-#   - Windows MinGW-w64  : mingw32-make EXE=SparkFish.exe EVALFILE=LiteFishnet-121426.bin
+#   - Windows MinGW-w64  : mingw32-make EXE=SparkFish.exe EVALFILE=LiteFish-net-v6-threats.bin
 #   - macOS (arm64/x64)  : make macos-arm64 / make macos-x64
 #   - Android NDK arm64  : make android-arm64 CXX=.../aarch64-linux-android24-clang++ CC=.../aarch64-linux-android24-clang
 # ============================================================================
@@ -96,14 +96,14 @@ else
     endif
 endif
 
-# Embedded NNUE support (explicit EVALFILE=... or auto-detect LiteFishnet-121426.bin / SparkfishV4.nnue)
+# Embedded NNUE support (explicit EVALFILE=... or auto-detect LiteFish-net-v6-threats.bin / SparkfishV4.nnue)
 ifneq ($(strip $(EVALFILE)),)
     EVALFILE_NORM := $(subst \,/,$(EVALFILE))
     CXXFLAGS += -DSPARKFISH_EMBED_NNUE "-DSPARKFISH_EVALFILE=\"$(EVALFILE_NORM)\""
-else ifneq ($(wildcard LiteFishnet-121426.bin),)
-    CXXFLAGS += -DSPARKFISH_EMBED_NNUE "-DSPARKFISH_EVALFILE=\"LiteFishnet-121426.bin\""
-else ifneq ($(wildcard $(SRC_DIR)/LiteFishnet-121426.bin),)
-    CXXFLAGS += -DSPARKFISH_EMBED_NNUE "-DSPARKFISH_EVALFILE=\"$(SRC_DIR)/LiteFishnet-121426.bin\""
+else ifneq ($(wildcard LiteFish-net-v6-threats.bin),)
+    CXXFLAGS += -DSPARKFISH_EMBED_NNUE "-DSPARKFISH_EVALFILE=\"LiteFish-net-v6-threats.bin\""
+else ifneq ($(wildcard $(SRC_DIR)/LiteFish-net-v6-threats.bin),)
+    CXXFLAGS += -DSPARKFISH_EMBED_NNUE "-DSPARKFISH_EVALFILE=\"$(SRC_DIR)/LiteFish-net-v6-threats.bin\""
 else ifneq ($(wildcard SparkfishV4.nnue),)
     CXXFLAGS += -DSPARKFISH_EMBED_NNUE "-DSPARKFISH_EVALFILE=\"SparkfishV4.nnue\""
 else ifneq ($(wildcard $(SRC_DIR)/SparkfishV4.nnue),)

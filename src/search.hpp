@@ -1396,7 +1396,7 @@ struct LmrTable {
         for (int d = 1; d < 64; ++d) {
             for (int m = 1; m < 64; ++m) {
                 reductions[static_cast<size_t>(d)][static_cast<size_t>(m)] =
-                    static_cast<int>(1024.0 * (0.66 + std::log(static_cast<double>(d)) * std::log(static_cast<double>(m)) / 1.89));
+                    static_cast<int>(1024.0 * (0.66 + std::log(static_cast<double>(d)) * std::log(static_cast<double>(m)) / 2.29));
             }
         }
     }
@@ -1714,15 +1714,15 @@ public:
             ctx_->node_stack[0].reduction = 0;
             ctx_->pv_length.fill(0);
 
-            // Dynamic aspiration window: base delta 25 (scaled by score magnitude up to 65), searching full depth
-            int delta = 25;
+            // Dynamic aspiration window: base delta 21 (scaled by score magnitude up to 65), searching full depth
+            int delta = 21;
             int alpha = -kInfiniteScore;
             int beta = kInfiniteScore;
 
             // Enable aspiration windows starting at depth >= 4 when a valid previous score is available
             if (depth >= 4 && !is_mate_score(prev_score) && (depth > start_d || limits_.initial_prev_score != kValueNone)) {
                 const int ref_avg = (avg_score == kValueNone) ? prev_score : avg_score;
-                delta = std::clamp(25 + (ref_avg * ref_avg) / 14000, 25, 65);
+                delta = std::clamp(21 + (ref_avg * ref_avg) / 14000, 21, 65);
                 alpha = std::max(-kInfiniteScore, prev_score - delta);
                 beta = std::min(kInfiniteScore, prev_score + delta);
             }
@@ -2329,7 +2329,7 @@ private:
             auto& child_acc = ctx_->acc_stack[static_cast<size_t>(next_slot)];
             child_acc.computed_white = false;
             child_acc.computed_black = false;
-            ctx_->node_stack[static_cast<size_t>(ply)].dirty = nnue::extract_dirty_features(us, moved, m, st);
+            nnue::extract_dirty_features_into(ctx_->node_stack[static_cast<size_t>(ply)].dirty, pos, us, moved, m, st);
 
             ctx_->node_stack[static_cast<size_t>(ply)].current_move = m;
             ctx_->node_stack[static_cast<size_t>(ply)].moved_piece  = moved;
@@ -2589,7 +2589,7 @@ private:
             if (depth <= 3 &&
                 eval != kValueNone &&
                 std::abs(alpha) < kMateThreshold &&
-                eval + 136 + 161 * depth <= alpha)
+                eval + 178 + 197 * depth <= alpha)
             {
                 const int q_score = quiescence<false>(pos, ply, alpha, beta, 0, is_in_check ? 1 : 0);
                 if (q_score <= alpha) {
@@ -2598,7 +2598,7 @@ private:
             }
 
             // (A) Reverse Futility Pruning (RFP)
-            const int rfp_margin = (improving ? 73 : 123) * depth;
+            const int rfp_margin = (improving ? 67 : 128) * depth;
             if (depth <= 8 &&
                 eval != kValueNone &&
                 eval - rfp_margin >= beta &&
@@ -2631,7 +2631,7 @@ private:
                 std::abs(beta) < kMateThreshold &&
                 has_non_pawn_material(pos, pos.side_to_move()))
             {
-                const int r = 3 + depth / 6 + std::min(3, (eval - beta) / 160);
+                const int r = 3 + depth / 6 + std::min(3, (eval - beta) / 85);
                 const int null_depth = depth - r;
 
                 StateInfo null_st{};
@@ -2673,7 +2673,7 @@ private:
             }
 
             // (C) ProbCut: after RFP and NMP, test high-SEE captures/promotions via qsearch pre-check and reduced-depth PVS verification
-            const int prob_beta = beta + 221 - 60 * (improving ? 1 : 0);
+            const int prob_beta = beta + 238 - 60 * (improving ? 1 : 0);
             if (depth >= 5 &&
                 std::abs(beta) < kMateThreshold &&
                 prob_beta < kMateThreshold &&
@@ -2714,7 +2714,7 @@ private:
                     auto& child_acc = ctx_->acc_stack[static_cast<size_t>(prob_next_slot)];
                     child_acc.computed_white = false;
                     child_acc.computed_black = false;
-                    ctx_->node_stack[ply_idx].dirty = nnue::extract_dirty_features(prob_us, prob_moved, pm, prob_st);
+                    nnue::extract_dirty_features_into(ctx_->node_stack[ply_idx].dirty, pos, prob_us, prob_moved, pm, prob_st);
                     ctx_->node_stack[ply_idx].current_move = pm;
                     ctx_->node_stack[ply_idx].moved_piece = prob_moved;
                     ctx_->node_stack[ply_idx].reduction = 0;
@@ -2849,13 +2849,13 @@ private:
                         int r_fixed = (depth >= 3) ? kLmrTable.get_fixed(depth, std::max(1, legal_moves + 1)) : 0;
                         if (tt_pv)      r_fixed -= 1024;
                         if (!improving) r_fixed += 1024;
-                        r_fixed -= (total_h * 202) >> 10;
+                        r_fixed -= (total_h * 122) >> 10;
                         const int lmr_r = std::max(0, (r_fixed + 512) >> 10);
                         const int lmr_depth = std::max(0, depth - 1 - lmr_r);
 
                         // (C1) Futility Pruning (FP): prune quiet moves at lmr_depth <= 8 when eval + fp_margin <= alpha
                         if (lmr_depth <= 8) {
-                            const int fp_margin = (improving ? 217 : 214) + (improving ? 277 : 142) * lmr_depth;
+                            const int fp_margin = (improving ? 228 : 225) + (improving ? 272 : 127) * lmr_depth;
                             if (eval != kValueNone && eval + fp_margin <= alpha) {
                                 if (stage == PickerStage::QuietMoves) {
                                     picker.skip_quiets();
@@ -2866,7 +2866,7 @@ private:
 
                         // (C1.5) Quiet SEE Pruning: prune quiet moves at lmr_depth <= 8 failing quadratic SEE threshold (208 = 100 cp scale)
                         if (lmr_depth <= 8) {
-                            if (!see_ge(pos, m, -35 * lmr_depth * lmr_depth - 140)) {
+                            if (!see_ge(pos, m, -33 * lmr_depth * lmr_depth - 140)) {
                                 continue;
                             }
                         }
@@ -2885,7 +2885,7 @@ private:
 
                         // (C3) History Pruning: prune quiet moves at base_lmr_depth <= 4 using 2-table sum (history + 2*conthist, total weight 3)
                         if (base_lmr_depth <= 4) {
-                            if (hp_hist < -2418 * (base_lmr_depth + 1)) {
+                            if (hp_hist < -2094 * (base_lmr_depth + 1)) {
                                 continue;
                             }
                         }
@@ -2915,7 +2915,7 @@ private:
                                 const int cap_hist = (cap_victim != PieceType::None)
                                     ? ctx_->heuristics.get_capture_history(cap_moved, m.to_sq(), cap_victim)
                                     : 0;
-                                const int cap_fp_margin = 200 + 210 * cap_lmr_depth + piece_value(cap_victim) + cap_hist / 16;
+                                const int cap_fp_margin = 200 + 205 * cap_lmr_depth + piece_value(cap_victim) + cap_hist / 16;
                                 if (eval + cap_fp_margin <= alpha) {
                                     continue;
                                 }
@@ -3027,7 +3027,7 @@ private:
             auto& child_acc = ctx_->acc_stack[static_cast<size_t>(next_slot)];
             child_acc.computed_white = false;
             child_acc.computed_black = false;
-            ctx_->node_stack[ply_idx].dirty = nnue::extract_dirty_features(us, moved, m, st);
+            nnue::extract_dirty_features_into(ctx_->node_stack[ply_idx].dirty, pos, us, moved, m, st);
             const uint64_t root_nodes_before = is_root ? stats_.nodes : 0ULL;
 
             ctx_->node_stack[ply_idx].current_move = m;
@@ -3114,7 +3114,7 @@ private:
                                     total_hist += ctx_->heuristics.get_conthist4(prev4_piece, prev4_to, moved, m.to_sq());
                                 }
                             }
-                            r -= (total_hist * 202) >> 10;
+                            r -= (total_hist * 122) >> 10;
                             reduction = (r + 512) >> 10;
                         }
                         else {

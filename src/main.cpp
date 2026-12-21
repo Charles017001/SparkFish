@@ -32,7 +32,7 @@ namespace valkyrie {
 
 // Full-stack self-test covering UCI protocol, Polyglot opening book, MultiPV, WDL, and Lazy SMP
 inline void run_stage5_self_test() {
-    std::cout << "=== SparkFish-261214L5 (main.cpp + uci.hpp) Full-Stack Self-Test ===\n";
+    std::cout << "=== SparkFish 261221L7 (main.cpp + uci.hpp) Full-Stack Self-Test ===\n";
 
     std::ostringstream uci_out;
     uci::UciEngine engine(uci_out);
@@ -42,7 +42,7 @@ inline void run_stage5_self_test() {
     engine.process_command("isready");
 
     const std::string handshake = uci_out.str();
-    SF_CHECK(handshake.find("id name SparkFish-261214L5") != std::string::npos);
+    SF_CHECK(handshake.find("id name SparkFish 261221L7") != std::string::npos);
     SF_CHECK(handshake.find("option name UCI_LimitStrength type check default false") != std::string::npos);
     SF_CHECK(handshake.find("option name UCI_Elo type spin") != std::string::npos);
     SF_CHECK(handshake.find("option name BlunderRate type spin default 0 min 0 max 100") != std::string::npos);
@@ -205,7 +205,7 @@ inline void run_stage5_self_test() {
             SF_CHECK(p.castling_rights() == CastlingRights::None);
             SF_CHECK(p.zobrist_key() == p.compute_zobrist_from_scratch());
 
-            const nnue::DirtyFeatures df = nnue::extract_dirty_features(us, moved, cm, st);
+            const nnue::DirtyFeatures df = nnue::extract_dirty_features(p, us, moved, cm, st);
             eval.update_on_make_move(p, df, acc_inc);
             eval.refresh_accumulator(p, acc_ref);
             SF_CHECK(eval.evaluate(p, acc_inc) == eval.evaluate(p, acc_ref));
