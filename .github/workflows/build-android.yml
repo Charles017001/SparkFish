@@ -1,12 +1,12 @@
-name: Build SparkFish 4.1 Android OEX
+name: Build SparkFish 4.1 Alpha Android OEX
 
 on:
   workflow_dispatch:
     inputs:
       evalfile_url:
-        description: "Direct download URL for NNUE weights (SparkfishV4.nnue). Leave empty to build without embedded NNUE."
+        description: "Direct download URL for NNUE weights (LiteFish-net-v6-threats.bin). Leave empty to build without embedded NNUE."
         required: false
-        default: "https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v5/SparkfishV4.nnue"
+        default: "https://huggingface.co/datasets/Charles102221/SparkFish-network/resolve/main/sparkfish_threats_v1_sb600.bin"
       api_level:
         description: "Android NDK minimum API level (default: 24)"
         required: false
@@ -67,15 +67,15 @@ jobs:
           EVALFILE_PATH=""
           if [ -n "$EVALFILE_URL" ]; then
             echo "Downloading NNUE from: $EVALFILE_URL"
-            curl -fL --retry 3 --retry-delay 5 "$EVALFILE_URL" -o SparkfishV4.nnue
-            if [ "$(stat -c%s SparkfishV4.nnue)" -le 1048576 ]; then
-              echo "::error::Downloaded NNUE file is unexpectedly small (<= 1 MB)."
+            curl -fL --retry 3 --retry-delay 5 "$EVALFILE_URL" -o LiteFish-net-v6-threats.bin
+            if [ "$(stat -c%s LiteFish-net-v6-threats.bin)" -lt 70000000 ]; then
+              echo "::error::Downloaded NNUE file is unexpectedly small (< 70 MB)."
               exit 1
             fi
-            EVALFILE_PATH="SparkfishV4.nnue"
+            EVALFILE_PATH="LiteFish-net-v6-threats.bin"
           else
-            for cand in "SparkfishV4.nnue" "src/SparkfishV4.nnue"; do
-              if [ -f "$cand" ] && [ "$(stat -c%s "$cand")" -gt 1048576 ]; then
+            for cand in "LiteFish-net-v6-threats.bin" "src/LiteFish-net-v6-threats.bin" "sparkfish_threats_v1_sb600.bin" "src/sparkfish_threats_v1_sb600.bin"; do
+              if [ -f "$cand" ] && [ "$(stat -c%s "$cand")" -ge 70000000 ]; then
                 EVALFILE_PATH="$cand"
                 break
               fi
@@ -86,8 +86,8 @@ jobs:
             ls -lh "$EVALFILE_PATH"
             echo "EVALFILE_ARG=EVALFILE=$EVALFILE_PATH" >> "$GITHUB_ENV"
           else
-            echo "::notice::No NNUE URL or local file (>1MB) provided; building without embedded NNUE."
-            echo "EVALFILE_ARG=" >> "$GITHUB_ENV"
+            echo "::notice::No NNUE URL or local file (>=70MB) provided; building without embedded NNUE."
+            echo "EVALFILE_ARG=NO_NET=1" >> "$GITHUB_ENV"
           fi
 
       - name: Build sparkfish-4.1-android-arm64
@@ -105,8 +105,13 @@ jobs:
           file sparkfish-4.1-android-arm64
           ls -lh sparkfish-4.1-android-arm64
 
-      - name: Package & sign OEX APK (with Logo icon)
+      - name: Package & sign OEX APK (with Logo, UI & Release Signing)
         shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -119,6 +124,7 @@ jobs:
           mkdir -p \
             apk_build/lib/arm64-v8a \
             apk_build/res/xml \
+            apk_build/res/drawable-nodpi \
             apk_build/res/mipmap-mdpi \
             apk_build/res/mipmap-hdpi \
             apk_build/res/mipmap-xhdpi \
@@ -131,7 +137,7 @@ jobs:
 
           cp sparkfish-4.1-android-arm64 apk_build/lib/arm64-v8a/libsparkfish.so
 
-          # Generate multi-density launcher icons from assets/Logo.png
+          # Generate multi-density launcher icons & crisp in-app Logo from assets/Logo.png
           python3 - << 'PYEOF'
           from PIL import Image
           import os
@@ -153,12 +159,17 @@ jobs:
               resized = img.resize((px, px), Image.Resampling.LANCZOS)
               resized.save(out, format="PNG", optimize=True)
               print(f"Generated {out} ({px}x{px})")
+
+          # High-resolution in-app logo for MainActivity
+          logo_out = os.path.join("apk_build", "res", "drawable-nodpi", "sparkfish_logo.png")
+          img.resize((384, 384), Image.Resampling.LANCZOS).save(logo_out, format="PNG", optimize=True)
+          print(f"Generated {logo_out} (384x384)")
           PYEOF
 
           cat << 'EOF' > apk_build/res/xml/enginelist.xml
           <?xml version="1.0" encoding="utf-8"?>
           <enginelist>
-              <engine name="SparkFish 4.1" filename="libsparkfish.so" target="arm64-v8a" />
+              <engine name="SparkFish 4.1 Alpha" filename="libsparkfish.so" target="arm64-v8a" />
           </enginelist>
           EOF
 
@@ -167,12 +178,13 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="com.sparkfish.oex"
               android:versionCode="410"
-              android:versionName="4.1">
+              android:versionName="4.1-alpha">
               <uses-sdk android:minSdkVersion="${ANDROID_API}" android:targetSdkVersion="34" />
               <application
-                  android:label="SparkFish 4.1"
+                  android:label="SparkFish 4.1 Alpha"
                   android:icon="@mipmap/ic_launcher"
                   android:roundIcon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
                   android:extractNativeLibs="true">
                   <activity
                       android:name="com.sparkfish.oex.MainActivity"
@@ -200,23 +212,287 @@ jobs:
           package com.sparkfish.oex;
 
           import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.Intent;
+          import android.content.res.ColorStateList;
+          import android.graphics.Canvas;
           import android.graphics.Color;
+          import android.graphics.ColorFilter;
+          import android.graphics.LinearGradient;
+          import android.graphics.Paint;
+          import android.graphics.PixelFormat;
+          import android.graphics.Rect;
+          import android.graphics.RectF;
+          import android.graphics.Shader;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.RippleDrawable;
+          import android.net.Uri;
           import android.os.Bundle;
+          import android.util.TypedValue;
           import android.view.Gravity;
+          import android.view.View;
+          import android.view.Window;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
           import android.widget.TextView;
 
           public class MainActivity extends Activity {
+
+              private static final String URL_GITHUB  = "https://github.com/Charles017001/SparkFish";
+              private static final String URL_WEBSITE = "https://charles017001.github.io/SparkFish-Website/";
+              private static final String PLAY_MARKET = "market://search?q=chessis&c=apps";
+              private static final String PLAY_WEB    = "https://play.google.com/store/search?q=chessis&c=apps";
+
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+
+                  Window window = getWindow();
+                  window.setStatusBarColor(Color.parseColor("#F8FAFC"));
+                  window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setFillViewport(true);
+                  scroll.setBackgroundColor(Color.parseColor("#F8FAFC"));
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER);
+                  int padH = dp(28);
+                  int padV = dp(36);
+                  root.setPadding(padH, padV, padH, padV);
+
+                  // Centered Logo
+                  ImageView logo = new ImageView(this);
+                  logo.setImageResource(R.drawable.sparkfish_logo);
+                  logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                  LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(128), dp(128));
+                  logoLp.bottomMargin = dp(20);
+                  root.addView(logo, logoLp);
+
+                  // Title
+                  TextView title = new TextView(this);
+                  title.setText("SparkFish 4.1 Alpha");
+                  title.setTextColor(Color.parseColor("#1F2937"));
+                  title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f);
+                  title.setTypeface(Typeface.DEFAULT_BOLD);
+                  title.setGravity(Gravity.CENTER);
+                  LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.WRAP_CONTENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT);
+                  titleLp.bottomMargin = dp(6);
+                  root.addView(title, titleLp);
+
+                  // Subtitle
+                  TextView subtitle = new TextView(this);
+                  subtitle.setText("OEX Chess Engine \u00B7 arm64-v8a");
+                  subtitle.setTextColor(Color.parseColor("#6B7280"));
+                  subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                  subtitle.setGravity(Gravity.CENTER);
+                  LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.WRAP_CONTENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT);
+                  subLp.bottomMargin = dp(10);
+                  root.addView(subtitle, subLp);
+
+                  // Short OEX hint
+                  TextView hint = new TextView(this);
+                  hint.setText("Load SparkFish from Chessis, DroidFish, or any OEX-compatible chess GUI.");
+                  hint.setTextColor(Color.parseColor("#9CA3AF"));
+                  hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                  hint.setGravity(Gravity.CENTER);
+                  LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                          dp(280),
+                          LinearLayout.LayoutParams.WRAP_CONTENT);
+                  hintLp.bottomMargin = dp(32);
+                  root.addView(hint, hintLp);
+
+                  // Three colorful gradient-bordered buttons (styled after assets/*.svg)
+                  root.addView(
+                          createGradientButton(
+                                  "GitHub Repository",
+                                  new int[] {
+                                      Color.parseColor("#0EA5E9"),
+                                      Color.parseColor("#3B82F6"),
+                                      Color.parseColor("#6366F1")
+                                  },
+                                  Color.parseColor("#6366F1"),
+                                  new View.OnClickListener() {
+                                      @Override
+                                      public void onClick(View v) {
+                                          openUrl(URL_GITHUB);
+                                      }
+                                  }),
+                          buttonLayoutParams());
+
+                  root.addView(
+                          createGradientButton(
+                                  "SparkFish Website",
+                                  new int[] {
+                                      Color.parseColor("#FF6B4A"),
+                                      Color.parseColor("#3B82F6"),
+                                      Color.parseColor("#10B981")
+                                  },
+                                  Color.parseColor("#FF6B4A"),
+                                  new View.OnClickListener() {
+                                      @Override
+                                      public void onClick(View v) {
+                                          openUrl(URL_WEBSITE);
+                                      }
+                                  }),
+                          buttonLayoutParams());
+
+                  root.addView(
+                          createGradientButton(
+                                  "Download Chess GUI (Chessis)",
+                                  new int[] {
+                                      Color.parseColor("#8B5CF6"),
+                                      Color.parseColor("#EC4899"),
+                                      Color.parseColor("#F59E0B")
+                                  },
+                                  Color.parseColor("#EC4899"),
+                                  new View.OnClickListener() {
+                                      @Override
+                                      public void onClick(View v) {
+                                          openGooglePlayChessis();
+                                      }
+                                  }),
+                          buttonLayoutParams());
+
+                  scroll.addView(root);
+                  setContentView(scroll);
+              }
+
+              private LinearLayout.LayoutParams buttonLayoutParams() {
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(280), dp(52));
+                  lp.bottomMargin = dp(14);
+                  return lp;
+              }
+
+              private View createGradientButton(
+                      String label,
+                      int[] borderColors,
+                      int arrowColor,
+                      View.OnClickListener listener) {
+                  LinearLayout btn = new LinearLayout(this);
+                  btn.setOrientation(LinearLayout.HORIZONTAL);
+                  btn.setGravity(Gravity.CENTER_VERTICAL);
+                  btn.setPadding(dp(20), 0, dp(18), 0);
+                  btn.setClickable(true);
+                  btn.setFocusable(true);
+                  btn.setElevation(dp(2));
+
+                  GradientBorderDrawable bg = new GradientBorderDrawable(
+                          Color.WHITE, borderColors, dpF(12f), dpF(2f));
+                  GradientDrawable mask = new GradientDrawable();
+                  mask.setShape(GradientDrawable.RECTANGLE);
+                  mask.setCornerRadius(dpF(12f));
+                  mask.setColor(Color.WHITE);
+
+                  int rippleColor = Color.argb(36, Color.red(arrowColor), Color.green(arrowColor), Color.blue(arrowColor));
+                  btn.setBackground(new RippleDrawable(ColorStateList.valueOf(rippleColor), bg, mask));
+
                   TextView tv = new TextView(this);
-                  tv.setBackgroundColor(Color.BLACK);
-                  tv.setTextColor(Color.WHITE);
-                  tv.setTextSize(18f);
-                  tv.setGravity(Gravity.CENTER);
-                  tv.setPadding(48, 48, 48, 48);
-                  tv.setText("SparkFish 4.1 (OEX Engine)\n\narm64-v8a\n\nOpen DroidFish, Chessis, or any OEX-compatible chess GUI to load SparkFish 4.1.");
-                  setContentView(tv);
+                  tv.setText(label);
+                  tv.setTextColor(Color.parseColor("#1F2937"));
+                  tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+                  tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+                          0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+                  btn.addView(tv, textLp);
+
+                  TextView arrow = new TextView(this);
+                  arrow.setText("\u2192");
+                  arrow.setTextColor(arrowColor);
+                  arrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+                  arrow.setTypeface(Typeface.DEFAULT_BOLD);
+                  btn.addView(arrow);
+
+                  btn.setOnClickListener(listener);
+                  return btn;
+              }
+
+              private void openUrl(String url) {
+                  try {
+                      Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                      startActivity(intent);
+                  } catch (ActivityNotFoundException ignored) {
+                      // No browser installed
+                  }
+              }
+
+              private void openGooglePlayChessis() {
+                  try {
+                      Intent market = new Intent(Intent.ACTION_VIEW, Uri.parse(PLAY_MARKET));
+                      startActivity(market);
+                  } catch (ActivityNotFoundException e) {
+                      openUrl(PLAY_WEB);
+                  }
+              }
+
+              private int dp(int value) {
+                  return Math.round(TypedValue.applyDimension(
+                          TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
+              }
+
+              private float dpF(float value) {
+                  return TypedValue.applyDimension(
+                          TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics());
+              }
+
+              private static final class GradientBorderDrawable extends Drawable {
+                  private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final int[] colors;
+                  private final float radius;
+                  private final float strokeWidth;
+                  private final RectF rect = new RectF();
+
+                  GradientBorderDrawable(int fillColor, int[] colors, float radius, float strokeWidth) {
+                      this.colors = colors;
+                      this.radius = radius;
+                      this.strokeWidth = strokeWidth;
+                      fillPaint.setStyle(Paint.Style.FILL);
+                      fillPaint.setColor(fillColor);
+                      strokePaint.setStyle(Paint.Style.STROKE);
+                      strokePaint.setStrokeWidth(strokeWidth);
+                  }
+
+                  @Override
+                  protected void onBoundsChange(Rect bounds) {
+                      super.onBoundsChange(bounds);
+                      float half = strokeWidth / 2f;
+                      rect.set(bounds.left + half, bounds.top + half, bounds.right - half, bounds.bottom - half);
+                      strokePaint.setShader(new LinearGradient(
+                              bounds.left, bounds.top, bounds.right, bounds.bottom,
+                              colors, null, Shader.TileMode.CLAMP));
+                  }
+
+                  @Override
+                  public void draw(Canvas canvas) {
+                      canvas.drawRoundRect(rect, radius, radius, fillPaint);
+                      canvas.drawRoundRect(rect, radius, radius, strokePaint);
+                  }
+
+                  @Override
+                  public void setAlpha(int alpha) {
+                      fillPaint.setAlpha(alpha);
+                      strokePaint.setAlpha(alpha);
+                  }
+
+                  @Override
+                  public void setColorFilter(ColorFilter colorFilter) {
+                      fillPaint.setColorFilter(colorFilter);
+                      strokePaint.setColorFilter(colorFilter);
+                  }
+
+                  @Override
+                  public int getOpacity() {
+                      return PixelFormat.TRANSLUCENT;
+                  }
               }
           }
           EOF
@@ -255,6 +531,7 @@ jobs:
           "$BUILD_TOOLS/aapt2" compile -o apk_build/res.zip --dir apk_build/res
           "$BUILD_TOOLS/aapt2" link -o apk_build/unsigned.apk -I "$PLATFORM_JAR" --manifest apk_build/AndroidManifest.xml --java apk_build/gen apk_build/res.zip
           javac -source 1.8 -target 1.8 -classpath "$PLATFORM_JAR" -d apk_build/classes \
+            apk_build/gen/com/sparkfish/oex/R.java \
             apk_build/src/com/sparkfish/oex/MainActivity.java \
             apk_build/src/com/sparkfish/oex/SparkFishProvider.java
           "$BUILD_TOOLS/d8" --lib "$PLATFORM_JAR" --output apk_build/dex $(find apk_build/classes -name '*.class')
@@ -263,15 +540,37 @@ jobs:
           (cd apk_build && zip -0 -u unsigned.apk lib/arm64-v8a/libsparkfish.so)
           "$BUILD_TOOLS/zipalign" -p -f 4 apk_build/unsigned.apk apk_build/aligned.apk
 
-          keytool -genkeypair -v -keystore apk_build/release.jks -alias sparkfish \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass sparkfish -keypass sparkfish \
-            -dname "CN=SparkFish, OU=Chess, O=SparkFish Team, L=Unknown, S=Unknown, C=US"
+          # Digital signing: prefer persistent release keystore from GitHub Secrets
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "Using persistent release keystore from GitHub Secrets."
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > apk_build/release.jks
+            KS_ALIAS="${ANDROID_KEY_ALIAS:-sparkfish}"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD secret is required when ANDROID_KEYSTORE_BASE64 is set}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured; falling back to an ephemeral signing key (APK upgrades over prior installs will fail until a persistent keystore secret is configured)."
+            KS_ALIAS="sparkfish"
+            KS_PASS="sparkfish"
+            KEY_PASS="sparkfish"
+            keytool -genkeypair -v -keystore apk_build/release.jks -alias "$KS_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=SparkFish, OU=Chess, O=SparkFish Team, L=Unknown, S=Unknown, C=US"
+          fi
 
-          "$BUILD_TOOLS/apksigner" sign --ks apk_build/release.jks --ks-key-alias sparkfish \
-            --ks-pass pass:sparkfish --key-pass pass:sparkfish \
-            --out SparkFish-4.1-arm64-OEX.apk apk_build/aligned.apk
-          "$BUILD_TOOLS/apksigner" verify SparkFish-4.1-arm64-OEX.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --ks apk_build/release.jks \
+            --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out SparkFish-4.1-arm64-OEX.apk \
+            apk_build/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs SparkFish-4.1-arm64-OEX.apk
+          rm -f apk_build/release.jks
           ls -lh SparkFish-4.1-arm64-OEX.apk
 
       - name: Upload Android OEX APK & Binary

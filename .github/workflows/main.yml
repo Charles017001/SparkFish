@@ -1,12 +1,12 @@
-name: Build SparkFish 4.1 Linux
+name: Build SparkFish 4.1 Alpha Linux
 
 on:
   workflow_dispatch:
     inputs:
       evalfile_url:
-        description: "Direct download URL for NNUE weights (SparkfishV4.nnue). Leave empty to build without embedded NNUE."
+        description: "Direct download URL for NNUE weights (LiteFish-net-v6-threats.bin). Leave empty to build without embedded NNUE."
         required: false
-        default: "https://github.com/Lester-chess/Sparkfish-NNUE-Pack/releases/download/v5/SparkfishV4.nnue"
+        default: "https://huggingface.co/datasets/Charles102221/SparkFish-network/resolve/main/sparkfish_threats_v1_sb600.bin"
 
 jobs:
   build-linux:
@@ -49,15 +49,15 @@ jobs:
           EVALFILE_PATH=""
           if [ -n "$EVALFILE_URL" ]; then
             echo "Downloading NNUE from: $EVALFILE_URL"
-            curl -fL --retry 3 --retry-delay 5 "$EVALFILE_URL" -o SparkfishV4.nnue
-            if [ "$(stat -c%s SparkfishV4.nnue)" -le 1048576 ]; then
-              echo "::error::Downloaded NNUE file is unexpectedly small (<= 1 MB)."
+            curl -fL --retry 3 --retry-delay 5 "$EVALFILE_URL" -o LiteFish-net-v6-threats.bin
+            if [ "$(stat -c%s LiteFish-net-v6-threats.bin)" -lt 70000000 ]; then
+              echo "::error::Downloaded NNUE file is unexpectedly small (< 70 MB)."
               exit 1
             fi
-            EVALFILE_PATH="SparkfishV4.nnue"
+            EVALFILE_PATH="LiteFish-net-v6-threats.bin"
           else
-            for cand in "SparkfishV4.nnue" "src/SparkfishV4.nnue"; do
-              if [ -f "$cand" ] && [ "$(stat -c%s "$cand")" -gt 1048576 ]; then
+            for cand in "LiteFish-net-v6-threats.bin" "src/LiteFish-net-v6-threats.bin" "sparkfish_threats_v1_sb600.bin" "src/sparkfish_threats_v1_sb600.bin"; do
+              if [ -f "$cand" ] && [ "$(stat -c%s "$cand")" -ge 70000000 ]; then
                 EVALFILE_PATH="$cand"
                 break
               fi
@@ -69,8 +69,8 @@ jobs:
             echo "EVALFILE_ARG=EVALFILE=$EVALFILE_PATH" >> "$GITHUB_ENV"
             echo "HAS_EMBEDDED_NNUE=true" >> "$GITHUB_ENV"
           else
-            echo "::notice::No NNUE URL or local file (>1MB) provided; building without embedded NNUE."
-            echo "EVALFILE_ARG=" >> "$GITHUB_ENV"
+            echo "::notice::No NNUE URL or local file (>=70MB) provided; building without embedded NNUE."
+            echo "EVALFILE_ARG=NO_NET=1" >> "$GITHUB_ENV"
             echo "HAS_EMBEDDED_NNUE=false" >> "$GITHUB_ENV"
           fi
 
@@ -86,9 +86,11 @@ jobs:
         if: ${{ matrix.can_run }}
         run: |
           set -euo pipefail
-          rm -f SparkfishV4.nnue
+          rm -f LiteFish-net-v6-threats.bin sparkfish_threats_v1_sb600.bin
           OUT=$(printf "uci\nisready\nquit\n" | "./${{ matrix.artifact }}")
           echo "$OUT"
+          echo "$OUT" | grep -q "id name SparkFish 4.1 Alpha"
+          echo "$OUT" | grep -q "option name OwnBook type check default false"
           if [ "$HAS_EMBEDDED_NNUE" = "true" ]; then
             echo "$OUT" | grep -q "loaded and verified"
           fi

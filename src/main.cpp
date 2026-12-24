@@ -1,5 +1,6 @@
 /**
  * @file main.cpp
+ * @version SparkFish 4.1 Alpha
  * @brief SparkFish C++20 Chess Engine - Main Entry Point & Full-Stack Self-Test Suite
  * @compile
  *   GCC/Clang: gcc -std=c11 -O3 -march=native -Isyzygy -c syzygy/tbprobe.c -o tbprobe.o && g++ -std=c++20 -O3 -march=native -pthread -Isyzygy -Wall -Wextra main.cpp tbprobe.o -o SparkFish
@@ -32,7 +33,7 @@ namespace valkyrie {
 
 // Full-stack self-test covering UCI protocol, Polyglot opening book, MultiPV, WDL, and Lazy SMP
 inline void run_stage5_self_test() {
-    std::cout << "=== SparkFish-261207L3 (main.cpp + uci.hpp) Full-Stack Self-Test ===\n";
+    std::cout << "=== SparkFish 4.1 Alpha (main.cpp + uci.hpp) Full-Stack Self-Test ===\n";
 
     std::ostringstream uci_out;
     uci::UciEngine engine(uci_out);
@@ -42,7 +43,10 @@ inline void run_stage5_self_test() {
     engine.process_command("isready");
 
     const std::string handshake = uci_out.str();
-    SF_CHECK(handshake.find("id name SparkFish-261207L3") != std::string::npos);
+    SF_CHECK(handshake.find("id name SparkFish 4.1 Alpha") != std::string::npos);
+    SF_CHECK(handshake.find("option name UCI_LimitStrength type check default false") != std::string::npos);
+    SF_CHECK(handshake.find("option name UCI_Elo type spin") != std::string::npos);
+    SF_CHECK(handshake.find("option name BlunderRate type spin default 0 min 0 max 100") != std::string::npos);
     SF_CHECK(handshake.find("option name Hash type spin") != std::string::npos);
     SF_CHECK(handshake.find("option name Threads type spin") != std::string::npos);
     SF_CHECK(handshake.find("option name NumaPolicy type combo") != std::string::npos);
@@ -50,13 +54,13 @@ inline void run_stage5_self_test() {
     SF_CHECK(handshake.find("option name Ponder type check default false") != std::string::npos);
     SF_CHECK(handshake.find("option name UCI_Chess960 type check default false") != std::string::npos);
     SF_CHECK(handshake.find("option name UCI_ShowWDL type check") != std::string::npos);
-    SF_CHECK(handshake.find("option name OwnBook type check default true") != std::string::npos);
+    SF_CHECK(handshake.find("option name OwnBook type check default false") != std::string::npos);
     SF_CHECK(handshake.find("option name BookBestMove type check default false") != std::string::npos);
     SF_CHECK(handshake.find("option name BookPath type string") != std::string::npos);
     SF_CHECK(handshake.find("option name EvalFile type string") != std::string::npos);
     SF_CHECK(handshake.find("uciok") != std::string::npos);
     SF_CHECK(handshake.find("readyok") != std::string::npos);
-    std::cout << "[PASS] UCI Handshake & Options Registered (Ponder=false, OwnBook=true)\n";
+    std::cout << "[PASS] UCI Handshake & Options Registered (Ponder=false, OwnBook=false)\n";
 
     // 2. Verify standard Polyglot hash test vectors (startpos, en passant, castling) and .bin book loading, OwnBook, and weighted selection
     {
@@ -119,7 +123,6 @@ inline void run_stage5_self_test() {
         engine.process_command("go depth 2");
         engine.wait_for_search();
         SF_CHECK(uci_out.str().find("info depth 2") != std::string::npos);
-        engine.process_command("setoption name OwnBook value true");
 
         std::cout << "[PASS] Official Polyglot Keys, Weighted Random Selection & OwnBook Verified\n";
 
@@ -202,7 +205,7 @@ inline void run_stage5_self_test() {
             SF_CHECK(p.castling_rights() == CastlingRights::None);
             SF_CHECK(p.zobrist_key() == p.compute_zobrist_from_scratch());
 
-            const nnue::DirtyFeatures df = nnue::extract_dirty_features(us, moved, cm, st);
+            const nnue::DirtyFeatures df = nnue::extract_dirty_features(p, us, moved, cm, st);
             eval.update_on_make_move(p, df, acc_inc);
             eval.refresh_accumulator(p, acc_ref);
             SF_CHECK(eval.evaluate(p, acc_inc) == eval.evaluate(p, acc_ref));
@@ -241,6 +244,79 @@ inline void run_stage5_self_test() {
         engine.process_command("setoption name UCI_Chess960 value false");
 
         std::cout << "[PASS] Chess960 (Shredder/X-FEN, Swap/Stay Castling, Pin Check, NNUE Delta & UCI) Verified\n";
+    }
+
+    // 6. Test UCI_LimitStrength + UCI_Elo Depth Jitter + BlunderRate PV2 Selection & Safety Guards
+    {
+        // 6a. Anchor curve verification
+        SF_CHECK((uci::compute_limit_depth_params(1350) == std::pair<int, int>{2, 1}));
+        SF_CHECK((uci::compute_limit_depth_params(1400) == std::pair<int, int>{3, 1}));
+        SF_CHECK((uci::compute_limit_depth_params(1800) == std::pair<int, int>{6, 2}));
+        SF_CHECK((uci::compute_limit_depth_params(2200) == std::pair<int, int>{9, 4}));
+        SF_CHECK((uci::compute_limit_depth_params(2600) == std::pair<int, int>{13, 4}));
+        SF_CHECK((uci::compute_limit_depth_params(3000) == std::pair<int, int>{16, 4}));
+        SF_CHECK((uci::compute_limit_depth_params(3200) == std::pair<int, int>{18, 4}));
+
+        engine.process_command("setoption name OwnBook value false");
+        engine.process_command("setoption name Threads value 1");
+        engine.process_command("setoption name MultiPV value 1");
+        engine.process_command("setoption name UCI_LimitStrength value true");
+        engine.process_command("setoption name UCI_Elo value 1400");
+        engine.process_command("setoption name BlunderRate value 0");
+
+        // 6b. Opening protection (fullmove <= 10): move 5 must reach full requested depth 6 despite UCI_Elo=1400 (2..4)
+        uci_out.str("");
+        uci_out.clear();
+        engine.process_command("position fen r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 5");
+        engine.process_command("go depth 6");
+        engine.wait_for_search();
+        SF_CHECK(uci_out.str().find("info depth 6 ") != std::string::npos);
+
+        // 6c. Middlegame Elo-driven depth jitter (fullmove > 10): at UCI_Elo=1400, max depth must stay in [2..4] and vary randomly
+        int min_seen_d = 99, max_seen_d = 0;
+        for (int trial = 0; trial < 20; ++trial) {
+            uci_out.str("");
+            uci_out.clear();
+            engine.process_command("position fen r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 12");
+            engine.process_command("go wtime 60000 btime 60000");
+            engine.wait_for_search();
+            int last_d = 0;
+            std::istringstream ls(uci_out.str());
+            std::string line;
+            while (std::getline(ls, line)) {
+                const auto pos_d = line.find("info depth ");
+                if (pos_d != std::string::npos) {
+                    last_d = std::stoi(line.substr(pos_d + 11));
+                }
+            }
+            SF_CHECK(last_d >= 2 && last_d <= 4);
+            min_seen_d = std::min(min_seen_d, last_d);
+            max_seen_d = std::max(max_seen_d, last_d);
+        }
+        SF_CHECK(max_seen_d > min_seen_d); // Confirms random depth jitter is active even when BlunderRate=0
+
+        // 6d. Safety guard verification: mate-in-1 / huge material drop (> 400 cp) must NEVER pick suicidal PV2 even at BlunderRate=100
+        engine.process_command("setoption name BlunderRate value 100");
+        uci_out.str("");
+        uci_out.clear();
+        // White has mate in 1 (Qh7# or Qg7#? Here Ra8# is sole mate-in-1: 6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 15)
+        engine.process_command("position fen 6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 15");
+        engine.process_command("go depth 4");
+        engine.wait_for_search();
+        SF_CHECK(uci_out.str().find("bestmove a1a8") != std::string::npos);
+
+        // Only one move captures the attacking queen (Qd1xd8) while any other move loses > 800 cp: 3q2k1/5ppp/8/8/8/8/5PPP/3Q2K1 w - - 0 15
+        uci_out.str("");
+        uci_out.clear();
+        engine.process_command("position fen 3q2k1/5ppp/8/8/8/8/5PPP/3Q2K1 w - - 0 15");
+        engine.process_command("go depth 4");
+        engine.wait_for_search();
+        SF_CHECK(uci_out.str().find("bestmove d1d8") != std::string::npos);
+        SF_CHECK(uci_out.str().find("multipv 2") == std::string::npos); // Display remains MultiPV=1
+
+        engine.process_command("setoption name BlunderRate value 0");
+        engine.process_command("setoption name UCI_LimitStrength value false");
+        std::cout << "[PASS] UCI_LimitStrength + Elo Depth Jitter + BlunderRate PV2 & Safety Guards Verified\n";
     }
 
     engine.process_command("quit");
@@ -289,7 +365,7 @@ inline int run_openbench_bench(int depth = 12) {
     if (!eval->load_embedded_network()) {
         const std::string exe_dir = uci::get_executable_directory();
         bool loaded = false;
-        for (const char* fname : { "SparkfishV4.nnue", "custom_1024x2.nnue", "sparkchess.nnue", "valkyrie.nnue" }) {
+        for (const char* fname : { "LiteFish-net-v6-threats.bin", "SparkfishV4.nnue", "custom_1024x2.nnue" }) {
             if (eval->load_network(exe_dir + fname) || eval->load_network(fname)) {
                 loaded = true;
                 break;

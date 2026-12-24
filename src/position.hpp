@@ -1,7 +1,8 @@
 /**
  * @file position.hpp
+ * @version SparkFish 4.1 Alpha
  * @brief SparkFish C++20 Chess Engine - Core Types, Bitboard, 16-bit Move,
- *        67,584-Dim K32H3 NNUE Indexing, StateInfo & Make/Undo Position Core.
+ *        (768x16hm PSQ + 23,296 Slider Threats)->1024x2->1x8 Bullet NNUE Indexing, StateInfo & Make/Undo Position Core.
  * @standard C++20 (-std=c++20 / /std:c++20)
  * @license GNU Affero General Public License v3.0 (AGPL-3.0)
  */
@@ -161,7 +162,7 @@ enum class Square : uint8_t {
     return (s == Square::None) ? Square::None : static_cast<Square>(static_cast<uint8_t>(s) ^ 56U);
 }
 
-// Horizontal flip (sq ^ 7): mirrors files for K32H3 NNUE when the king is on files a-d
+// Horizontal flip (sq ^ 7): mirrors files for NNUE king-bucket horizontal symmetry
 [[nodiscard]] constexpr Square flip_horizontal(Square s) noexcept {
     return (s == Square::None) ? Square::None : static_cast<Square>(static_cast<uint8_t>(s) ^ 7U);
 }
@@ -1374,7 +1375,7 @@ int main() {
 
     const uint64_t init_hash = pos.zobrist_key();
 
-    std::cout << "=== Valkyrie C++20 Engine (position.hpp) - Stage 1 Self-Test ===\n";
+    std::cout << "=== SparkFish 4.1 Alpha (position.hpp) - Stage 1 Self-Test ===\n";
     std::cout << "Initial FEN     : " << pos.to_fen() << "\n";
     std::cout << "Zobrist Key     : 0x" << std::hex << std::setw(16) << std::setfill('0')
               << init_hash << " ( scratch match: YES )" << std::dec << "\n";

@@ -1,5 +1,6 @@
 /**
  * @file movegen.hpp
+ * @version SparkFish 4.1 Alpha
  * @brief SparkFish C++20 Chess Engine - Precomputed Attack Tables,
  *        Fancy Magic Bitboards (with optional BMI2 PEXT hardware acceleration),
  *        Pseudo-Legal Move Generator, Pin/En-Passant-Aware Legal Check, and Perft Suite.
@@ -419,30 +420,52 @@ inline constexpr LineTables kLines = generate_line_tables();
     return in_check(pos, pos.side_to_move());
 }
 
-// Compute the bitboard of all squares attacked by attacker (used by threat-aware history)
-[[nodiscard]] inline Bitboard compute_attacked_squares(const Position& pos, Color attacker) noexcept {
+// Tiered enemy attack bitboards computed in a single pass per node (used by threat-aware history & quiet ordering)
+struct ThreatInfo {
+    Bitboard all{0ULL};
+    Bitboard by_pawn{0ULL};
+    Bitboard by_minor{0ULL};
+    Bitboard by_rook{0ULL};
+};
+
+[[nodiscard]] inline ThreatInfo compute_threat_info(const Position& pos, Color attacker) noexcept {
+    ThreatInfo ti{};
     const Bitboard occ = pos.occupancy();
     const Bitboard pawns = pos.pieces(attacker, PieceType::Pawn);
-    Bitboard atk = (attacker == Color::White)
+    ti.by_pawn = (attacker == Color::White)
         ? (pawns.shift<Direction::NorthEast>() | pawns.shift<Direction::NorthWest>())
         : (pawns.shift<Direction::SouthEast>() | pawns.shift<Direction::SouthWest>());
 
+    Bitboard minors = ti.by_pawn;
     for (Square sq : pos.pieces(attacker, PieceType::Knight)) {
-        atk |= attacks::knight_attacks(sq);
+        minors |= attacks::knight_attacks(sq);
     }
-    const Bitboard diag_sliders = pos.pieces(attacker, PieceType::Bishop) | pos.pieces(attacker, PieceType::Queen);
-    for (Square sq : diag_sliders) {
-        atk |= attacks::bishop_attacks(sq, occ);
+    for (Square sq : pos.pieces(attacker, PieceType::Bishop)) {
+        minors |= attacks::bishop_attacks(sq, occ);
     }
-    const Bitboard orth_sliders = pos.pieces(attacker, PieceType::Rook) | pos.pieces(attacker, PieceType::Queen);
-    for (Square sq : orth_sliders) {
-        atk |= attacks::rook_attacks(sq, occ);
+    ti.by_minor = minors;
+
+    Bitboard rooks = minors;
+    for (Square sq : pos.pieces(attacker, PieceType::Rook)) {
+        rooks |= attacks::rook_attacks(sq, occ);
+    }
+    ti.by_rook = rooks;
+
+    Bitboard all = rooks;
+    for (Square sq : pos.pieces(attacker, PieceType::Queen)) {
+        all |= attacks::queen_attacks(sq, occ);
     }
     const Bitboard k_bb = pos.pieces(attacker, PieceType::King);
     if (k_bb.any()) {
-        atk |= attacks::king_attacks(k_bb.lsb());
+        all |= attacks::king_attacks(k_bb.lsb());
     }
-    return atk;
+    ti.all = all;
+    return ti;
+}
+
+// Compute the bitboard of all squares attacked by attacker
+[[nodiscard]] inline Bitboard compute_attacked_squares(const Position& pos, Color attacker) noexcept {
+    return compute_threat_info(pos, attacker).all;
 }
 
 // ============================================================================
@@ -1243,7 +1266,7 @@ int main() {
         {"Position 3 EP/Pin (Depth 5)", "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 5, 674624ULL}
     }};
 
-    std::cout << "=== Valkyrie C++20 Engine (movegen.hpp) - Stage 2 Perft Verification Suite ===\n";
+    std::cout << "=== SparkFish 4.1 Alpha (movegen.hpp) - Stage 2 Perft Verification Suite ===\n";
     Position pos;
     for (const auto& tc : kSuite) {
         const bool ok = pos.set_from_fen(tc.fen);
@@ -1264,7 +1287,7 @@ int main() {
         assert(nodes == tc.expected_nodes);
     }
 
-    std::cout << "All Perft tests passed with 100% accuracy.\n";
+    std::cout << "All Perft tests passed.\n";
     return 0;
 }
 #endif
