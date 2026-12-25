@@ -2177,11 +2177,15 @@ private:
     int   root_depth_ = 1;
     int   nmp_min_ply_ = 0; // Minimum ply allowed for NMP during high-depth verification search
 
-    // Smooth 50-move-rule evaluation damping (shuffling damping); does not modify raw_eval stored in TT
+    // Smooth 50-move-rule evaluation damping (shuffling damping); does not modify raw_eval stored in TT.
+    // Preserves gentle damping for hmc <= 20 (90%..100%) and ramps linearly to 0% at hmc == 100.
     [[nodiscard]] static constexpr int apply_rule50_damping(int eval, int halfmove_clock) noexcept {
         if (eval == kValueNone || is_mate_score(eval)) return eval;
         const int hmc = std::clamp(halfmove_clock, 0, 100);
-        return (eval * (200 - hmc)) / 200;
+        if (hmc <= 20) {
+            return (eval * (200 - hmc)) / 200;
+        }
+        return (eval * (100 - hmc) * 9) / 800;
     }
 
     // Compute draw score for the side to move (converts UCI cp contempt to kEvalScale=220 internal units ~155 = 100 cp, preserving negamax sign)
@@ -2347,13 +2351,15 @@ private:
         bool tt_hit = false;
         Move tt_move = Move::null();
         int  tt_score = kValueNone;
+        const bool allow_tt_cutoff = (pos.halfmove_clock() < 90);
         if (tt_->probe(pos.zobrist_key(), tte)) {
             tt_hit = true;
             ++stats_.tt_hits;
             tt_move = tte.move();
             tt_score = score_from_tt(tte.score, ply);
-            // Non-PV nodes use standard TT cutoffs; PV nodes only cut off on deeper PVS entries (depth > 0), skipping qsearch entries (depth <= 0)
-            if ((!IsPV || tte.depth > 0) &&
+            // Non-PV nodes use standard TT cutoffs; PV nodes only cut off on deeper PVS entries (depth > 0), skipping qsearch entries (depth <= 0).
+            // Disable TT cutoffs at halfmove_clock >= 90 to avoid stale low-hmc scores masking an impending 50-move draw.
+            if (allow_tt_cutoff && (!IsPV || tte.depth > 0) &&
                 (tte.bound() == TTBound::Exact ||
                  (tte.bound() == TTBound::LowerBound && tt_score >= beta) ||
                  (tte.bound() == TTBound::UpperBound && tt_score <= alpha)))
@@ -2385,8 +2391,8 @@ private:
                 std::clamp(damped_stand_pat + q_corr, -kMateThreshold + 1, kMateThreshold - 1));
             best_score = stand_pat;
 
-            // Refine stand-pat baseline with TT score (PV nodes only trust deeper depth > 0 PVS entries)
-            if ((!IsPV || tte.depth > 0) && tt_hit && !is_mate_score(tt_score) &&
+            // Refine stand-pat baseline with TT score (PV nodes only trust deeper depth > 0 PVS entries; disabled at hmc >= 90)
+            if (allow_tt_cutoff && (!IsPV || tte.depth > 0) && tt_hit && !is_mate_score(tt_score) &&
                 (tte.bound() == TTBound::Exact ||
                  (tte.bound() == TTBound::LowerBound && tt_score > best_score) ||
                  (tte.bound() == TTBound::UpperBound && tt_score < best_score)))
@@ -2581,6 +2587,7 @@ private:
         bool tt_hit  = false;
         Move tt_move = Move::null();
         int  tt_score = kValueNone;
+        const bool allow_tt_cutoff = (pos.halfmove_clock() < 90);
 
         if (excluded_move.is_none() && tt_->probe(pos.zobrist_key(), tte)) {
             tt_hit = true;
@@ -2588,8 +2595,8 @@ private:
             tt_move = tte.move();
             tt_score = score_from_tt(tte.score, ply);
 
-            // Direct TT cutoff on non-PV nodes when stored depth is sufficient
-            if (!IsPV && tte.depth >= depth) {
+            // Direct TT cutoff on non-PV nodes when stored depth is sufficient (disabled at hmc >= 90 to prevent 50-move blindness)
+            if (!IsPV && allow_tt_cutoff && tte.depth >= depth) {
                 if (tte.bound() == TTBound::Exact ||
                     (tte.bound() == TTBound::LowerBound && tt_score >= beta) ||
                     (tte.bound() == TTBound::UpperBound && tt_score <= alpha))
@@ -2684,9 +2691,9 @@ private:
             static_eval = apply_style_bias(pos, obj_static_eval);
             ctx_->node_stack[ply_idx].static_eval = static_eval;
 
-            // Refine eval using the TT score for forward pruning (Razoring/RFP/NMP/FP) without altering static_eval, improving, or CorrHist
+            // Refine eval using the TT score for forward pruning (Razoring/RFP/NMP/FP) without altering static_eval, improving, or CorrHist (disabled at hmc >= 90)
             eval = static_eval;
-            if (tt_hit && !is_mate_score(tt_score) &&
+            if (allow_tt_cutoff && tt_hit && !is_mate_score(tt_score) &&
                 (tte.bound() == TTBound::Exact ||
                  (tte.bound() == TTBound::LowerBound && tt_score > eval) ||
                  (tte.bound() == TTBound::UpperBound && tt_score < eval)))
@@ -2765,7 +2772,8 @@ private:
             }
 
             // (A2) Fast TT ProbCut: cut off immediately when a sufficiently deep TT lower/exact bound exceeds beta + 350
-            if (depth >= 5 &&
+            if (allow_tt_cutoff &&
+                depth >= 5 &&
                 tt_hit &&
                 tte.depth >= depth - 4 &&
                 (tte.bound() == TTBound::LowerBound || tte.bound() == TTBound::Exact) &&
@@ -2834,7 +2842,8 @@ private:
                 prob_beta < kMateThreshold &&
                 static_eval != kValueNone)
             {
-                if (tt_hit &&
+                if (allow_tt_cutoff &&
+                    tt_hit &&
                     tte.depth >= depth - 3 &&
                     (tte.bound() == TTBound::LowerBound || tte.bound() == TTBound::Exact) &&
                     !is_mate_score(tt_score) &&
