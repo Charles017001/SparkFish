@@ -1316,7 +1316,7 @@ public:
         main_numa_node_ = detect_current_numa_node();
 
         // Print startup banner with engine identity and NNUE load status
-        out_ << "SparkFish 4.1 Alpha by SparkFish Team\n";
+        out_ << "SparkFish 4.1 Alpha by Charles Everett\n";
         if (shared_evaluator_->is_network_loaded()) {
             out_ << "info string NNUE: \"" << options_.eval_file << "\" loaded and verified ("
                  << nnue::kRawFileSize << " B raw / " << nnue::kPaddedFileSize << " B padded)\n";
@@ -1622,7 +1622,7 @@ private:
     void cmd_uci() {
         std::lock_guard<std::mutex> lock(io_mutex_);
         out_ << "id name SparkFish 4.1 Alpha\n"
-            << "id author SparkFish Team\n"
+            << "id author Charles Everett\n"
             << "option name UCI_LimitStrength type check default " << (options_.uci_limit_strength ? "true" : "false") << "\n"
             << "option name UCI_Elo type spin default " << options_.uci_elo << " min 1350 max 3200\n"
             << "option name BlunderRate type spin default " << options_.blunder_rate << " min 0 max 100\n"
