@@ -137,12 +137,12 @@ jobs:
 
           cp sparkfish-4.1-android-arm64 apk_build/lib/arm64-v8a/libsparkfish.so
 
-          # Generate multi-density launcher icons & crisp in-app Logo from assets/Logo.png
+          # Generate multi-density launcher icons & crisp in-app Logo from assets/Logo.jpg
           python3 - << 'PYEOF'
           from PIL import Image
           import os
 
-          src = "assets/Logo.png"
+          src = "assets/Logo.jpg"
           if not os.path.isfile(src):
               raise FileNotFoundError(f"Logo icon not found: {src}")
 

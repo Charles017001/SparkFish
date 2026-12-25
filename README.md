@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="./assets/Logo.png" alt="SparkFish Logo" width="160" style="border-radius: 20%;">
+  <img src="./assets/Logo.jpg" alt="SparkFish Logo" width="160" style="border-radius: 20%;">
   <h1>SparkFish 4.1 Alpha</h1>
   <p>A strong C++20 UCI chess engine</p>
   <p>Supported: Android / Windows / macOS / Linux</p>
